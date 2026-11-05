@@ -31,14 +31,11 @@ public struct SequoiaBatteryRingView: View {
     }
 
     private var hasTopPowerBadge: Bool {
-        item.isCharging || item.isPausedAt80 || item.isOnACPower
+        item.isCharging && item.percentage < 100 && !item.isPausedAt80
     }
 
     private var topBadgeSymbolName: String {
-        if showSubtitle && !item.isCharging {
-            return "powerplug.fill"
-        }
-        return "bolt.fill"
+        "bolt.fill"
     }
 
     private var progressColor: Color {
@@ -346,7 +343,7 @@ private struct BCUIBatteryGlyphMiniView: View {
     @Environment(\.widgetRenderingMode) private var widgetRenderingMode
 
     private var hasBolt: Bool {
-        item.isCharging || item.isPausedAt80 || item.isOnACPower
+        item.isCharging && item.percentage < 100 && !item.isPausedAt80
     }
 
     private var fillColor: Color {

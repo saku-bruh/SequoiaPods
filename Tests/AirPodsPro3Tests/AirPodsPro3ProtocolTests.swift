@@ -110,6 +110,17 @@ struct AirPodsPro3ProtocolRunner {
         check(c1.leftBattery == 76 && c1.isLeftCharging == true, "Expected Left bud in case 76% charging")
         check(c1.rightBattery == -1 && c1.isLidOpen == false, "Expected Right bud absent (-1) and lid closed")
 
+        // 7. Test 100% Full Charge (`04 44 E4 E4 64` & `0x2029` `0E E4 E4 E4`) Does NOT Report as Charging
+        let fullBudsInCasePkt = Data([
+            0x4C, 0x00, 0x07, 0x19, 0x01, 0x27, 0x20, 0x34,
+            0xAA, 0xBA, 0x3B, 0x00, 0x04, 0x44,
+            0xE4, 0xE4, 0x64,
+            0x97, 0xA4, 0xF7, 0xB0, 0x31, 0x96, 0x06, 0x12, 0x77, 0xD0, 0x9A, 0x66
+        ])
+        let f1 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: fullBudsInCasePkt, encKey: nil)!
+        check(f1.leftBattery == 100 && f1.rightBattery == 100 && f1.caseBattery == 100, "Expected 100% on L, R, and Case")
+        check(f1.isLeftCharging == false && f1.isRightCharging == false && f1.isCaseCharging == false, "100% full buds/case must not show as charging")
+
         print("ALL \(passed) SEQUOIAPODS TELEMETRY, IN-EAR & WIDGET CHECKS PASSED.")
     }
 }

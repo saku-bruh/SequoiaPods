@@ -212,12 +212,13 @@ public final class SharedBatteryStore: @unchecked Sendable {
             let current = desc[kIOPSCurrentCapacityKey as String] as? Int ?? 0
             let maxCap = max(1, desc[kIOPSMaxCapacityKey as String] as? Int ?? 100)
             let pct = max(0, min(100, Int((Double(current) / Double(maxCap)) * 100.0)))
-            let isCharging = (desc[kIOPSIsChargingKey as String] as? Int ?? 0) != 0
+            let rawIsCharging = (desc[kIOPSIsChargingKey as String] as? Int ?? 0) != 0
                 || (desc[kIOPSIsChargingKey as String] as? Bool == true)
             let powerSourceState = desc[kIOPSPowerSourceStateKey as String] as? String ?? ""
             let isOnACPower = (powerSourceState == (kIOPSACPowerValue as String))
             let optimizedEngaged = (desc["Optimized Battery Charging Engaged"] as? Int ?? 0) != 0
-            let isPausedAt80 = (isOnACPower && !isCharging && (75...85).contains(pct)) || optimizedEngaged
+            let isPausedAt80 = (isOnACPower && !rawIsCharging && (75...85).contains(pct)) || optimizedEngaged
+            let isCharging = rawIsCharging && pct < 100 && !isPausedAt80
 
             if type == (kIOPSInternalBatteryType as String) {
                 state.macBattery = pct
@@ -285,14 +286,14 @@ public final class SharedBatteryStore: @unchecked Sendable {
             state.leftBattery = (1...100).contains(prevLeft)
                 ? prevLeft
                 : SharedBatteryStore.shared.loadLastLeftBattery()
-            state.isLeftCharging = prevLeftChg
+            state.isLeftCharging = prevLeftChg && state.leftBattery < 100
             state.isLeftInCase = prevLeftChg
         }
         if !foundRightAccessory {
             state.rightBattery = (1...100).contains(prevRight)
                 ? prevRight
                 : SharedBatteryStore.shared.loadLastRightBattery()
-            state.isRightCharging = prevRightChg
+            state.isRightCharging = prevRightChg && state.rightBattery < 100
             state.isRightInCase = prevRightChg
         }
         if !foundCaseAccessory {
@@ -300,7 +301,7 @@ public final class SharedBatteryStore: @unchecked Sendable {
                 ? prevCase
                 : SharedBatteryStore.shared.loadLastCaseBattery()
             state.caseBattery = fallbackCase
-            state.isCaseCharging = prevCaseChg
+            state.isCaseCharging = prevCaseChg && fallbackCase < 100
             state.isCaseBeaconActive = true
         }
         state.isConnected = true

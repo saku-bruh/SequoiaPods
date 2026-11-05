@@ -137,9 +137,10 @@ public enum BLEProximityDecryptor {
                 let leftPct = (leftRaw != 0xFF && (leftRaw & 0x7F) <= 100) ? Int(leftRaw & 0x7F) : -1
                 let rightPct = (rightRaw != 0xFF && (rightRaw & 0x7F) <= 100) ? Int(rightRaw & 0x7F) : -1
 
-                let caseChg = (casePct >= 0) && ((caseRaw & 0x80) != 0)
-                let leftChg = (leftPct >= 0) && ((leftRaw & 0x80) != 0)
-                let rightChg = (rightPct >= 0) && ((rightRaw & 0x80) != 0)
+                let isOptimizedHold = (flags & 0x40) != 0
+                let caseChg = (casePct >= 0 && casePct < 100) && ((caseRaw & 0x80) != 0) && !(isOptimizedHold && casePct == 80)
+                let leftChg = (leftPct >= 0 && leftPct < 100) && ((leftRaw & 0x80) != 0) && !(isOptimizedHold && leftPct == 80)
+                let rightChg = (rightPct >= 0 && rightPct < 100) && ((rightRaw & 0x80) != 0) && !(isOptimizedHold && rightPct == 80)
 
                 if casePct >= 0 || leftPct >= 0 || rightPct >= 0 {
                     return DecryptedBLEBatteryState(
@@ -246,8 +247,10 @@ public enum BLEProximityDecryptor {
             }
         }
 
-        // 2. AirPods Pro 3 (`0x2027` / `0x2028`) plaintext 1% telemetry block when connected (`bytes[10] == bytes[11]`, e.g. `05 05` or `09 09`)
-        if bytes.count >= 15 && bytes[10] != 0 && bytes[10] == bytes[11] {
+        // 2. AirPods Pro 3 (`0x2027` / `0x2028`) plaintext 1% telemetry block when connected
+        // (`bytes[10] == (bytes[11] & 0x3F)`, e.g. `05 05`, `09 09`, or `04 44` where bit 0x40 indicates charge complete / 80% optimized hold)
+        if bytes.count >= 15 && bytes[10] != 0 && (bytes[10] == (bytes[11] & 0x3F)) {
+            let isChargeCompleteOrPaused = (bytes[11] & 0x40) != 0
             let firstPodRaw = bytes[12]
             let secondPodRaw = bytes[13]
             let caseRaw = bytes[14]
@@ -256,9 +259,13 @@ public enum BLEProximityDecryptor {
             let secondPct = Int(secondPodRaw & 0x7F)
             let casePct = Int(caseRaw & 0x7F)
 
-            let firstChg = (firstPodRaw & 0x80) != 0
-            let secondChg = (secondPodRaw & 0x80) != 0
-            let caseChg = (caseRaw & 0x80) != 0
+            let firstDocked = (firstPodRaw & 0x80) != 0
+            let secondDocked = (secondPodRaw & 0x80) != 0
+            let casePlugged = (caseRaw & 0x80) != 0
+
+            let firstChg = firstDocked && firstPct < 100 && !isChargeCompleteOrPaused
+            let secondChg = secondDocked && secondPct < 100 && !isChargeCompleteOrPaused
+            let caseChg = casePlugged && casePct < 100 && !(isChargeCompleteOrPaused && casePct == 80)
 
             if firstPct <= 100 || secondPct <= 100 {
                 let leftPct = (isPacketLeftFirst ? firstPct : secondPct) <= 100 ? (isPacketLeftFirst ? firstPct : secondPct) : -1
@@ -266,6 +273,8 @@ public enum BLEProximityDecryptor {
                 let validCasePct = casePct <= 100 ? casePct : -1
                 let leftChg = isPacketLeftFirst ? firstChg : secondChg
                 let rightChg = isPacketLeftFirst ? secondChg : firstChg
+                let leftDocked = isPacketLeftFirst ? firstDocked : secondDocked
+                let rightDocked = isPacketLeftFirst ? secondDocked : firstDocked
 
                 return DecryptedBLEBatteryState(
                     modelID: modelID,
@@ -277,8 +286,8 @@ public enum BLEProximityDecryptor {
                     isLeftCharging: leftChg,
                     isRightCharging: rightChg,
                     isCaseCharging: caseChg,
-                    isLeftInEar: leftChg ? false : rawLeftInEar,
-                    isRightInEar: rightChg ? false : rawRightInEar,
+                    isLeftInEar: leftDocked ? false : rawLeftInEar,
+                    isRightInEar: rightDocked ? false : rawRightInEar,
                     isLidOpen: isLidOpen
                 )
             }
