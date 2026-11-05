@@ -5,6 +5,7 @@ import WidgetKit
 
 public struct MainDashboardView: View {
     @ObservedObject var manager: AirPodsPro3BluetoothManager
+    @ObservedObject private var systemManager = SystemPermissionsAndLoginManager.shared
     @AppStorage("sequoiapods_show_dock_icon") private var showDockIcon: Bool = false
 
     public init(manager: AirPodsPro3BluetoothManager) {
@@ -137,6 +138,16 @@ public struct MainDashboardView: View {
                         Divider()
 
                         settingToggleRow(
+                            "Open at Login",
+                            isOn: Binding(
+                                get: { systemManager.isOpenAtLoginEnabled },
+                                set: { systemManager.setOpenAtLogin($0) }
+                            )
+                        )
+
+                        Divider()
+
+                        settingToggleRow(
                             "Show Icon in Dock",
                             isOn: Binding(
                                 get: { showDockIcon },
@@ -149,6 +160,29 @@ public struct MainDashboardView: View {
                                 }
                             )
                         )
+
+                        Divider()
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Full Disk Access")
+                                    .font(.system(size: 12))
+                                Text("Prevents cross-app container permission prompts")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if systemManager.isFullDiskAccessGranted {
+                                Label("Granted", systemImage: "checkmark.circle.fill")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Color(nsColor: .systemGreen))
+                            } else {
+                                Button("Grant Access…") {
+                                    systemManager.presentFullDiskAccessAlert()
+                                }
+                                .controlSize(.small)
+                            }
+                        }
                     }
                 }
 
@@ -204,6 +238,7 @@ public struct MainDashboardView: View {
         .frame(width: 440, height: 520)
         .onAppear {
             manager.pollLiveHardwareState()
+            systemManager.refreshStatus()
         }
     }
 

@@ -3,6 +3,7 @@ import SwiftUI
 
 public struct MenuBarPopoverView: View {
     @ObservedObject var manager: AirPodsPro3BluetoothManager
+    @ObservedObject private var systemManager = SystemPermissionsAndLoginManager.shared
     @Environment(\.openWindow) private var openWindow
 
     public init(manager: AirPodsPro3BluetoothManager) {
@@ -77,6 +78,39 @@ public struct MenuBarPopoverView: View {
                 )
             )
 
+            cleanToggleRow(
+                title: "Open at Login",
+                isOn: Binding(
+                    get: { systemManager.isOpenAtLoginEnabled },
+                    set: { systemManager.setOpenAtLogin($0) }
+                )
+            )
+
+            if !systemManager.isFullDiskAccessGranted {
+                Button {
+                    systemManager.presentFullDiskAccessAlert()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "lock.shield")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.orange)
+                        Text("Grant Full Disk Access…")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Spacer()
+                        Image(systemName: "arrow.up.forward")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.orange.opacity(0.12))
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
             Divider()
 
             HStack {
@@ -108,6 +142,7 @@ public struct MenuBarPopoverView: View {
         .frame(width: 356)
         .onAppear {
             manager.pollLiveHardwareState()
+            systemManager.refreshStatus()
         }
     }
 

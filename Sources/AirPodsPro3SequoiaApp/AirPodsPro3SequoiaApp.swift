@@ -12,6 +12,9 @@ struct SequoiaPodsApp: App {
         DispatchQueue.main.async {
             NSApp?.setActivationPolicy(showInDock ? .regular : .accessory)
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            SystemPermissionsAndLoginManager.shared.promptForFullDiskAccessOnLaunchIfNeeded()
+        }
     }
 
     @MainActor

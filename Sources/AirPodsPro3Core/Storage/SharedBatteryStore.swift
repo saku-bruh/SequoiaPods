@@ -39,21 +39,6 @@ public final class SharedBatteryStore: @unchecked Sendable {
         return dir
     }
 
-    private var widgetContainerStateURL: URL {
-        let dir = URL(fileURLWithPath: realUserHomeDirectory)
-            .appendingPathComponent("Library/Containers/com.saku.AirPodsPro3Sequoia.WidgetExtension/Data/Library/Application Support/AirPodsPro3Sequoia", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("state.json")
-    }
-
-    private var groupContainerStateURL: URL? {
-        if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupIdentifier) {
-            try? FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
-            return container.appendingPathComponent("state.json")
-        }
-        return nil
-    }
-
     public var sharedStateFileURL: URL {
         sharedDirectoryURL.appendingPathComponent("state.json")
     }
@@ -124,20 +109,9 @@ public final class SharedBatteryStore: @unchecked Sendable {
 
         guard let data = try? encoder.encode(mutable) else { return }
 
-        // 1. Write to AppSupport shared JSON file & widget sandbox container JSON file
+        // Write only to ~/Library/Application Support/AirPodsPro3Sequoia/state.json and UserDefaults.standard
+        // (Never touch ~/Library/Containers/ or ~/Library/Group Containers/, which triggers TCC "access data from other apps"!)
         try? data.write(to: sharedStateFileURL, options: .atomic)
-        try? data.write(to: widgetContainerStateURL, options: .atomic)
-
-        // 2. Write to Group Container JSON file if available
-        if let groupURL = groupContainerStateURL {
-            try? data.write(to: groupURL, options: .atomic)
-        }
-
-        // 3. Write to App Group UserDefaults & standard UserDefaults
-        if let groupDefaults = UserDefaults(suiteName: Self.appGroupIdentifier) {
-            groupDefaults.set(data, forKey: Self.stateDefaultsKey)
-            groupDefaults.synchronize()
-        }
         UserDefaults.standard.set(data, forKey: Self.stateDefaultsKey)
 
         if reloadWidget {
@@ -153,30 +127,21 @@ public final class SharedBatteryStore: @unchecked Sendable {
     }
 
     public func loadState() -> AirPodsPro3State {
-        // 1. Try Group Container JSON file
-        if let groupURL = groupContainerStateURL,
-           let data = try? Data(contentsOf: groupURL),
-           var decoded = try? decoder.decode(AirPodsPro3State.self, from: data) {
-            Self.applyLiveIOKitPowerSources(to: &decoded)
-            return decoded
-        }
-
-        // 2. Try App Support JSON file
+        // 1. Try App Support JSON file
         if let data = try? Data(contentsOf: sharedStateFileURL),
            var decoded = try? decoder.decode(AirPodsPro3State.self, from: data) {
             Self.applyLiveIOKitPowerSources(to: &decoded)
             return decoded
         }
 
-        // 3. Try App Group UserDefaults
-        if let groupDefaults = UserDefaults(suiteName: Self.appGroupIdentifier),
-           let data = groupDefaults.data(forKey: Self.stateDefaultsKey),
+        // 2. Try standard UserDefaults
+        if let data = UserDefaults.standard.data(forKey: Self.stateDefaultsKey),
            var decoded = try? decoder.decode(AirPodsPro3State.self, from: data) {
             Self.applyLiveIOKitPowerSources(to: &decoded)
             return decoded
         }
 
-        // 4. Build live state directly from IOKit power sources
+        // 3. Build live state directly from IOKit power sources
         var fallback = AirPodsPro3State()
         Self.applyLiveIOKitPowerSources(to: &fallback)
         return fallback
@@ -185,7 +150,7 @@ public final class SharedBatteryStore: @unchecked Sendable {
     // MARK: - Persist Magic Cloud Keys (IRK & ENC_KEY)
 
     public func saveMagicKeys(irk: Data?, encKey: Data?) {
-        let defaults = UserDefaults(suiteName: Self.appGroupIdentifier) ?? .standard
+        let defaults = UserDefaults.standard
         if let irk, irk.count == 16 {
             defaults.set(irk, forKey: Self.magicKeysIRKKey)
         }
@@ -195,7 +160,7 @@ public final class SharedBatteryStore: @unchecked Sendable {
     }
 
     public func loadMagicKeys() -> (irk: Data?, encKey: Data?) {
-        let defaults = UserDefaults(suiteName: Self.appGroupIdentifier) ?? .standard
+        let defaults = UserDefaults.standard
         return (
             irk: defaults.data(forKey: Self.magicKeysIRKKey),
             encKey: defaults.data(forKey: Self.magicKeysEncKey)
