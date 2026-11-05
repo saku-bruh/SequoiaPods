@@ -231,6 +231,9 @@ public final class SharedBatteryStore: @unchecked Sendable {
         let prevLeft = state.leftBattery
         let prevRight = state.rightBattery
         let prevCase = state.caseBattery
+        let prevLeftChg = state.isLeftCharging
+        let prevRightChg = state.isRightCharging
+        let prevCaseChg = state.isCaseCharging
 
         var foundLeftAccessory = false
         var foundRightAccessory = false
@@ -317,19 +320,22 @@ public final class SharedBatteryStore: @unchecked Sendable {
             state.leftBattery = (1...100).contains(prevLeft)
                 ? prevLeft
                 : SharedBatteryStore.shared.loadLastLeftBattery()
+            state.isLeftCharging = prevLeftChg
+            state.isLeftInCase = prevLeftChg
         }
         if !foundRightAccessory {
             state.rightBattery = (1...100).contains(prevRight)
                 ? prevRight
                 : SharedBatteryStore.shared.loadLastRightBattery()
+            state.isRightCharging = prevRightChg
+            state.isRightInCase = prevRightChg
         }
         if !foundCaseAccessory {
             let fallbackCase = (1...100).contains(prevCase)
                 ? prevCase
                 : SharedBatteryStore.shared.loadLastCaseBattery()
             state.caseBattery = fallbackCase
-            state.isCaseCharging = false
-            state.isCasePausedAt80 = false
+            state.isCaseCharging = prevCaseChg
             state.isCaseBeaconActive = true
         }
         state.isConnected = true

@@ -96,6 +96,20 @@ struct AirPodsPro3ProtocolRunner {
         check(quietestPkt[6] == 0x2E && quietestPkt[7] == 0, "UI 100% Adaptive must encode wire byte 0 (quietest)")
         check(loudestPkt[6] == 0x2E && loudestPkt[7] == 100, "UI 0% Adaptive must encode wire byte 100 (most ambient sound)")
 
+        // 6. Test AirPods Pro 3 U2 Case (`0x2029`) Closed-Lid `subType 0x06` Beacon (`4C 00 07 11 06 29 20 09 C0 CC FF ...`)
+        let closedCasePkt = Data([
+            0x4C, 0x00, 0x07, 0x11, 0x06, 0x29, 0x20, 0x09,
+            0xC0, // Case: 0x80 | 64% (Charging)
+            0xCC, // Left in case: 0x80 | 76% (Charging)
+            0xFF, // Right not in case
+            0x5B, 0x02, 0x00, 0x00, 0x00, 0x00, 0xEA, 0x1A, 0x0A, 0x00
+        ])
+        let c1 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: closedCasePkt, encKey: nil)!
+        check(c1.modelID == 0x2029 && c1.isCaseOnlyBeacon == true, "Expected 0x2029 closed-lid U2 case beacon")
+        check(c1.caseBattery == 64 && c1.isCaseCharging == true, "Expected Case 64% charging")
+        check(c1.leftBattery == 76 && c1.isLeftCharging == true, "Expected Left bud in case 76% charging")
+        check(c1.rightBattery == -1 && c1.isLidOpen == false, "Expected Right bud absent (-1) and lid closed")
+
         print("ALL \(passed) SEQUOIAPODS TELEMETRY, IN-EAR & WIDGET CHECKS PASSED.")
     }
 }

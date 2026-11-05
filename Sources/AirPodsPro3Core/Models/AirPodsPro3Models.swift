@@ -8,7 +8,8 @@ public enum AirPodsPro3Hardware {
     /// AirPods Pro 3 (`AirPodsPro1,3` / `AirPods3,4`) Bluetooth Product IDs:
     /// - `0x2027` (`Device1,8231`, BLE Proximity LE bytes `27 20`)
     /// - `0x2028` (`Device1,8232`, BLE Proximity LE bytes `28 20`)
-    public static let productIDs: Set<UInt16> = [0x2027, 0x2028]
+    /// - `0x2029` (`Device1,8233`, A3122 U2 MagSafe Charging Case BLE `29 20`)
+    public static let productIDs: Set<UInt16> = [0x2027, 0x2028, 0x2029]
 
     /// Legacy AirPods Pro 1/2 Product IDs for fallback detection
     public static let legacyProProductIDs: Set<UInt16> = [0x200E, 0x2014, 0x2024]

@@ -66,6 +66,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     private var hasReceivedLiveL2CAPBattery: Bool = false
     private var blePeekCentral: CBCentralManager?
     private var lastBLEPeekTime: Date = .distantPast
+    private var logStreamProcess: Process?
 
     private override init() {
         var initialState = SharedBatteryStore.shared.loadState()
@@ -106,6 +107,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
         // 4. Start 2.0s live hardware synchronization timer
         startLiveHardwarePollTimer()
+
+        // 5. Subscribe to bluetoothd's iCloud-decrypted 0x2029 (Closed U2 Case) & 0x2027 BLE logs
+        startBluetoothdMagicPairingLogStream()
     }
 
     private func registerPowerSourceNotifications() {
@@ -860,6 +864,124 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             }
         }
     }
+
+    public func applyDecodedBLEAdvertisement(_ decoded: DecryptedBLEBatteryState) {
+        guard AirPodsPro3Hardware.productIDs.contains(decoded.modelID) || decoded.isCaseOnlyBeacon else {
+            return
+        }
+
+        let before = state
+        if (1...100).contains(decoded.caseBattery) {
+            state.caseBattery = decoded.caseBattery
+            state.isCaseCharging = decoded.isCaseCharging
+            state.isCaseBeaconActive = true
+            SharedBatteryStore.shared.saveLastCaseBattery(decoded.caseBattery)
+        }
+        if (1...100).contains(decoded.leftBattery) {
+            state.leftBattery = decoded.leftBattery
+            state.isLeftCharging = decoded.isLeftCharging
+            state.isLeftInCase = decoded.isLeftCharging
+            if decoded.isLeftCharging {
+                state.isLeftInEar = false
+            }
+            SharedBatteryStore.shared.saveLastBudBattery(left: decoded.leftBattery)
+        } else if decoded.isCaseOnlyBeacon && decoded.leftBattery < 0 {
+            state.isLeftCharging = false
+            state.isLeftInCase = false
+        }
+        if (1...100).contains(decoded.rightBattery) {
+            state.rightBattery = decoded.rightBattery
+            state.isRightCharging = decoded.isRightCharging
+            state.isRightInCase = decoded.isRightCharging
+            if decoded.isRightCharging {
+                state.isRightInEar = false
+            }
+            SharedBatteryStore.shared.saveLastBudBattery(right: decoded.rightBattery)
+        } else if decoded.isCaseOnlyBeacon && decoded.rightBattery < 0 {
+            state.isRightCharging = false
+            state.isRightInCase = false
+        }
+        connectionStatusDescription = state.placementSummary
+        if state != before {
+            persistAndReloadWidgets()
+        }
+    }
+
+    nonisolated private static func parseAMfDPackets(fromLogChunk text: String) -> [Data] {
+        var results: [Data] = []
+        var searchRange = text.startIndex..<text.endIndex
+        while let markerRange = text.range(of: "AMfD <", range: searchRange) {
+            let start = markerRange.upperBound
+            guard let endRange = text.range(of: ">", range: start..<text.endIndex) else { break }
+            let hexSlice = text[start..<endRange.lowerBound]
+            let bytes = hexSlice.split(whereSeparator: { $0.isWhitespace }).compactMap { UInt8($0, radix: 16) }
+            if bytes.count >= 11 {
+                results.append(Data(bytes))
+            }
+            searchRange = endRange.upperBound..<text.endIndex
+        }
+        return results
+    }
+
+    private func startBluetoothdMagicPairingLogStream() {
+        guard logStreamProcess == nil else { return }
+
+        // 1. One-shot 3-minute lookback so we immediately pick up the latest closed-lid 0x2029 Case broadcast at launch
+        Task.detached(priority: .utility) {
+            let lookback = Process()
+            lookback.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+            lookback.arguments = [
+                "show",
+                "--last", "3m",
+                "--predicate", "process == \"bluetoothd\" AND (eventMessage CONTAINS \"29 20\" OR eventMessage CONTAINS \"27 20\")"
+            ]
+            let pipe = Pipe()
+            lookback.standardOutput = pipe
+            lookback.standardError = FileHandle.nullDevice
+            try? lookback.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            lookback.waitUntilExit()
+            if let text = String(data: data, encoding: .utf8) {
+                let packets = Self.parseAMfDPackets(fromLogChunk: text)
+                await MainActor.run {
+                    for pkt in packets {
+                        if let decoded = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: pkt, encKey: nil) {
+                            AirPodsPro3BluetoothManager.shared.applyDecodedBLEAdvertisement(decoded)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Real-time stream of bluetoothd's iCloud-decrypted 0x2029 (Closed U2 Case) & 0x2027 BLE logs
+        let stream = Process()
+        stream.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+        stream.arguments = [
+            "stream",
+            "--style", "compact",
+            "--predicate", "process == \"bluetoothd\" AND (eventMessage CONTAINS \"29 20\" OR eventMessage CONTAINS \"27 20\")"
+        ]
+        let pipe = Pipe()
+        stream.standardOutput = pipe
+        stream.standardError = FileHandle.nullDevice
+
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            let packets = Self.parseAMfDPackets(fromLogChunk: text)
+            guard !packets.isEmpty else { return }
+            Task { @MainActor in
+                for pkt in packets {
+                    if let decoded = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: pkt, encKey: nil) {
+                        AirPodsPro3BluetoothManager.shared.applyDecodedBLEAdvertisement(decoded)
+                    }
+                }
+            }
+        }
+
+        try? stream.run()
+        self.logStreamProcess = stream
+    }
 }
 
 // MARK: - CBCentralManagerDelegate (One-Shot Passive Case Battery Peek)
@@ -883,7 +1005,7 @@ extension AirPodsPro3BluetoothManager: CBCentralManagerDelegate {
         rssi RSSI: NSNumber
     ) {
         guard let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
-              mfg.count >= 15,
+              mfg.count >= 11,
               mfg[0] == 0x4C, mfg[1] == 0x00, mfg[2] == 0x07 else {
             return
         }
@@ -901,27 +1023,7 @@ extension AirPodsPro3BluetoothManager: CBCentralManagerDelegate {
             }
 
             central.stopScan()
-
-            let before = self.state
-            if (0...100).contains(decoded.caseBattery) {
-                self.state.caseBattery = decoded.caseBattery
-                self.state.isCaseCharging = decoded.isCaseCharging
-                self.state.isCaseBeaconActive = true
-                SharedBatteryStore.shared.saveLastCaseBattery(decoded.caseBattery)
-            }
-            if !decoded.isCaseOnlyBeacon {
-                if (0...100).contains(decoded.leftBattery) {
-                    self.state.isLeftCharging = decoded.isLeftCharging
-                    self.state.isLeftInCase = decoded.isLeftCharging
-                }
-                if (0...100).contains(decoded.rightBattery) {
-                    self.state.isRightCharging = decoded.isRightCharging
-                    self.state.isRightInCase = decoded.isRightCharging
-                }
-            }
-            if self.state != before {
-                self.persistAndReloadWidgets()
-            }
+            self.applyDecodedBLEAdvertisement(decoded)
         }
     }
 }

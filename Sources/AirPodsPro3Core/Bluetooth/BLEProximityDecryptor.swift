@@ -123,6 +123,41 @@ public enum BLEProximityDecryptor {
         let subType = bytes[2] // 0x01 = Full Proximity Pairing, 0x06 = Independent Case Beacon (APP3 A3122)
 
         if subType == 0x06 {
+            let modelID = UInt16(bytes[3]) | (UInt16(bytes[4]) << 8)
+            let flags = bytes[5]
+            let isLidOpen = (flags & 0x01) == 0
+
+            // Plaintext / bluetoothd-decrypted `07 11 06 29 20 <flags> <case_raw> <left_raw> <right_raw> ...`
+            if bytes.count >= 9 {
+                let caseRaw = bytes[6]
+                let leftRaw = bytes[7]
+                let rightRaw = bytes[8]
+
+                let casePct = (caseRaw != 0xFF && (caseRaw & 0x7F) <= 100) ? Int(caseRaw & 0x7F) : -1
+                let leftPct = (leftRaw != 0xFF && (leftRaw & 0x7F) <= 100) ? Int(leftRaw & 0x7F) : -1
+                let rightPct = (rightRaw != 0xFF && (rightRaw & 0x7F) <= 100) ? Int(rightRaw & 0x7F) : -1
+
+                let caseChg = (casePct >= 0) && ((caseRaw & 0x80) != 0)
+                let leftChg = (leftPct >= 0) && ((leftRaw & 0x80) != 0)
+                let rightChg = (rightPct >= 0) && ((rightRaw & 0x80) != 0)
+
+                if casePct >= 0 || leftPct >= 0 || rightPct >= 0 {
+                    return DecryptedBLEBatteryState(
+                        modelID: modelID,
+                        isCaseOnlyBeacon: true,
+                        leftBattery: leftPct,
+                        rightBattery: rightPct,
+                        caseBattery: casePct,
+                        isLeftCharging: leftChg,
+                        isRightCharging: rightChg,
+                        isCaseCharging: caseChg,
+                        isLeftInEar: false,
+                        isRightInEar: false,
+                        isLidOpen: isLidOpen
+                    )
+                }
+            }
+
             if let encKey, bytes.count >= 20 {
                 let cipherBlock = Data(bytes.suffix(16))
                 if let decrypted = aes128ECB(block: cipherBlock, key: encKey, encrypt: false) {
@@ -131,7 +166,7 @@ public enum BLEProximityDecryptor {
                     let casePct = Int(rawCase & 0x7F)
                     let isCaseChg = (rawCase & 0x80) != 0
                     return DecryptedBLEBatteryState(
-                        modelID: 0x2027,
+                        modelID: modelID,
                         isCaseOnlyBeacon: true,
                         leftBattery: -1,
                         rightBattery: -1,
@@ -141,7 +176,7 @@ public enum BLEProximityDecryptor {
                         isCaseCharging: isCaseChg,
                         isLeftInEar: false,
                         isRightInEar: false,
-                        isLidOpen: false
+                        isLidOpen: isLidOpen
                     )
                 }
             }
