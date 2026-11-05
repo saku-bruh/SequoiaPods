@@ -1,0 +1,67 @@
+import AirPodsPro3Core
+import AppKit
+import SwiftUI
+
+@main
+struct SequoiaPodsApp: App {
+    @StateObject private var btManager = AirPodsPro3BluetoothManager.shared
+
+    init() {
+        _ = AirPodsPro3BluetoothManager.shared
+    }
+
+    @MainActor
+    private static let cachedMenuBarImage: NSImage = {
+        let size = NSSize(width: 19, height: 14)
+        let img = NSImage(size: size, flipped: true) { rect in
+            let primary = SVGPathShape(
+                svgPath: AirPodsPro3VectorPaths.combinedPrimaryPath,
+                viewBox: AirPodsPro3VectorPaths.combinedViewBox
+            ).path(in: rect)
+            NSColor.black.withAlphaComponent(0.90).setFill()
+            NSBezierPath(cgPath: primary.cgPath).fill()
+
+            let secondary = SVGPathShape(
+                svgPath: AirPodsPro3VectorPaths.combinedSecondaryPath,
+                viewBox: AirPodsPro3VectorPaths.combinedViewBox
+            ).path(in: rect)
+            let secBezier = NSBezierPath(cgPath: secondary.cgPath)
+            secBezier.windingRule = .evenOdd
+            NSColor.black.withAlphaComponent(0.45).setFill()
+            secBezier.fill()
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }()
+
+    var body: some Scene {
+        Window("SequoiaPods", id: "studio") {
+            MainDashboardView(manager: btManager)
+        }
+        .windowResizability(.contentSize)
+
+        MenuBarExtra {
+            MenuBarPopoverView(manager: btManager)
+        } label: {
+            HStack(spacing: 4) {
+                Image(nsImage: Self.cachedMenuBarImage)
+                if btManager.state.isConnected {
+                    Text("\(activeEarbudBattery)%")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+            }
+        }
+        .menuBarExtraStyle(.window)
+    }
+
+    private var activeEarbudBattery: Int {
+        if btManager.state.isLeftInEar && !btManager.state.isRightInEar && btManager.state.leftBattery >= 0 {
+            return btManager.state.leftBattery
+        }
+        if btManager.state.isRightInEar && !btManager.state.isLeftInEar && btManager.state.rightBattery >= 0 {
+            return btManager.state.rightBattery
+        }
+        return max(0, btManager.state.combinedBudsBattery)
+    }
+}

@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>BuildMachineOSBuild</key>
+    <string>24H225</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>SequoiaPods</string>
+    <key>CFBundleExecutable</key>
+    <string>AirPodsPro3Sequoia</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.saku.AirPodsPro3Sequoia</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>SequoiaPods</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.1</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>MacOSX</string>
+    </array>
+    <key>CFBundleVersion</key>
+    <string>3</string>
+    <key>DTCompiler</key>
+    <string>com.apple.compilers.llvm.clang.1_0</string>
+    <key>DTPlatformBuild</key>
+    <string>24F74</string>
+    <key>DTPlatformName</key>
+    <string>macosx</string>
+    <key>DTPlatformVersion</key>
+    <string>15.5</string>
+    <key>DTSDKBuild</key>
+    <string>24F74</string>
+    <key>DTSDKName</key>
+    <string>macosx15.5</string>
+    <key>DTXcode</key>
+    <string>1630</string>
+    <key>DTXcodeBuild</key>
+    <string>16E6052g</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>SequoiaPods communicates with your AirPods Pro 3 to provide Noise Control, Adaptive Audio, ear detection, and 1% case and earbud battery telemetry.</string>
+    <key>NSMotionUsageDescription</key>
+    <string>SequoiaPods uses headphone motion sensors to detect Nod and Shake head gestures.</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>

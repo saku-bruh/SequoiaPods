@@ -1,0 +1,251 @@
+import Foundation
+
+public enum AACPOpcode: UInt16, Sendable {
+    case batteryNotification       = 0x0004
+    case earDetection              = 0x0006
+    case controlCommand            = 0x0009
+    case requestNotifications      = 0x000F
+    case timeSync                  = 0x0010
+    case rtBuddyCommand            = 0x0017
+    case stemPress                 = 0x0019
+    case renameDevice              = 0x001A
+    case proximityInfo             = 0x001D
+    case regionalCountryUnlock     = 0x0029
+    case magicCloudKeys            = 0x0030
+    case connectedDevices          = 0x0033
+    case audioSource               = 0x0043
+    case conversationalDucking     = 0x004B
+    case capabilitiesHandshake     = 0x004D
+    case headphoneAccommodationEQ  = 0x0053
+    case sleepDetectionEvent       = 0x0057
+    case highQualityDoAPMicStream  = 0x0058
+    case personalTranslation       = 0x0060
+    case customEQ                  = 0x0063
+}
+
+public enum ATTHandle: UInt8, Sendable {
+    case transparency       = 0x18
+    case loudSoundReduction = 0x1B
+    case hearingAid         = 0x2A
+}
+
+public struct AACPPacketBuilder: Sendable {
+    public static let headerPrefix: [UInt8] = [0x04, 0x00, 0x04, 0x00]
+
+    // MARK: - Session Bootstrap
+
+    /// Initial AAP L2CAP PSM 0x1001 Handshake
+    public static let handshakePacket = Data([
+        0x00, 0x00, 0x04, 0x00,
+        0x01, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    ])
+
+    /// Secondary Service Channel 4 Connect Packet
+    public static let connectService4Packet = Data([
+        0x00, 0x00, 0x04, 0x00,
+        0x01, 0x00, 0x03, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    ])
+
+    /// Advertises macOS Tahoe / iOS 26 Host Feature Capabilities (Opcode 0x4D)
+    public static let hostCapabilitiesPacket = Data([
+        0x04, 0x00, 0x04, 0x00,
+        0x4D, 0x00, 0xD7, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00
+    ])
+
+    /// Subscribes to all telemetry notifications on L2CAP 0x1001 (Opcode 0x0F)
+    public static let requestNotificationsPacket = Data([
+        0x04, 0x00, 0x04, 0x00,
+        0x0F, 0x00, 0xFF, 0xFF, 0xFF, 0xFF
+    ])
+
+    /// Requests the 16-byte IRK (0x01) and 16-byte AES-128-ECB ENC_KEY (0x04)
+    /// used to resolve RPAs and decrypt BLE Proximity Pairing & Case beacons.
+    public static let requestMagicCloudKeysPacket = Data([
+        0x04, 0x00, 0x04, 0x00,
+        0x30, 0x00, 0x05, 0x00
+    ])
+
+    /// Unlocks regional Hearing Aid / PPE / Loud Sound Reduction restrictions (Opcode 0x29)
+    public static let regionalHearingUnlockPacket = Data([
+        0x04, 0x00, 0x04, 0x00,
+        0x29, 0x00, 0x00, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF
+    ])
+
+    // MARK: - Generic Control Command (Opcode 0x09)
+
+    public static func controlCommand(
+        _ id: AACPControlCommandID,
+        d0: UInt8,
+        d1: UInt8 = 0x00,
+        d2: UInt8 = 0x00,
+        d3: UInt8 = 0x00
+    ) -> Data {
+        Data([
+            0x04, 0x00, 0x04, 0x00,
+            0x09, 0x00,
+            id.rawValue,
+            d0, d1, d2, d3
+        ])
+    }
+
+    // MARK: - AirPods Pro 3 Feature Control Builders
+
+    public static func setListeningMode(_ mode: ListeningMode) -> Data {
+        controlCommand(.listeningMode, d0: mode.rawValue)
+    }
+
+    public static func setAdaptiveANCStrength(_ strength: Int) -> Data {
+        // In AACP 0x2E (AUTO_ANC_STRENGTH):
+        // Wire 100 = More Ambient Sound (UI 0%); Wire 0 = Maximum Noise Reduction / Quietest (UI 100%)
+        let clampedUI = max(0, min(100, strength))
+        let wireValue = UInt8(100 - clampedUI)
+        return controlCommand(.autoANCStrength, d0: wireValue)
+    }
+
+    public static func setConversationalAwareness(enabled: Bool) -> Data {
+        controlCommand(.conversationDetectConfig, d0: enabled ? 0x01 : 0x02)
+    }
+
+    public static func setPersonalizedVolume(enabled: Bool) -> Data {
+        controlCommand(.adaptiveVolumeConfig, d0: enabled ? 0x01 : 0x02)
+    }
+
+    public static func setAllowOffListeningMode(enabled: Bool) -> Data {
+        controlCommand(.allowOffListeningMode, d0: enabled ? 0x01 : 0x02)
+    }
+
+    public static func setOneBudANC(enabled: Bool) -> Data {
+        controlCommand(.oneBudANCMode, d0: enabled ? 0x01 : 0x02)
+    }
+
+    public static func setSleepDetection(enabled: Bool) -> Data {
+        controlCommand(.sleepDetectionConfig, d0: enabled ? 0x01 : 0x02)
+    }
+
+    public static func setPPEHearingProtection(enabled: Bool) -> Data {
+        controlCommand(.ppeToggleConfig, d0: enabled ? 0x01 : 0x02)
+    }
+
+    public static func setPPECapLevel(dBA: Int) -> Data {
+        let clamped = UInt8(max(75, min(100, dBA)))
+        return controlCommand(.ppeCapLevelConfig, d0: clamped)
+    }
+
+    public static func setHearingAid(enabled: Bool) -> Data {
+        controlCommand(
+            .hearingAidConfig,
+            d0: enabled ? 0x01 : 0x02,
+            d1: enabled ? 0x02 : 0x01
+        )
+    }
+
+    public static func setCaseChargingSounds(enabled: Bool) -> Data {
+        controlCommand(.inCaseToneConfig, d0: enabled ? 0x01 : 0x02)
+    }
+
+    public static func setCaseToneVolume(_ volume: Int) -> Data {
+        let clamped = UInt8(max(0, min(100, volume)))
+        return controlCommand(.inCaseToneVolume, d0: clamped)
+    }
+
+    public static func setRawStemGestures(enabled: Bool) -> Data {
+        controlCommand(.rawGesturesConfig, d0: enabled ? 0x01 : 0x00)
+    }
+
+    public static func setHeartRateControlState(enabled: Bool) -> Data {
+        controlCommand(.hrmState, d0: enabled ? 0x01 : 0x02)
+    }
+
+    // MARK: - Device Rename (Opcode 0x1A)
+
+    public static func renameDevice(_ newName: String) -> Data {
+        let utf8 = Array(newName.utf8)
+        let length = UInt8(min(255, utf8.count))
+        var bytes: [UInt8] = [0x04, 0x00, 0x04, 0x00, 0x1A, 0x00, 0x01, length, 0x00]
+        bytes.append(contentsOf: utf8.prefix(Int(length)))
+        return Data(bytes)
+    }
+
+    // MARK: - High-Quality 64kHz AAC-ELD / Opus Uplink Mic Stream (Opcode 0x58)
+
+    public static func setHighQualityMicrophoneStream(enabled: Bool) -> Data {
+        Data([
+            0x04, 0x00, 0x04, 0x00,
+            0x58, 0x00,
+            0x00, 0x00, 0x09, 0x00,
+            0x00, enabled ? 0x01 : 0x00,
+            0x82, 0x00, 0x00, 0x00,
+            0x04, 0x96, 0x00
+        ])
+    }
+
+    // MARK: - 140-Byte 8-Band Float32 Audiogram & Headphone Accommodations (Opcode 0x53)
+
+    /// Encodes the 140-byte AACP `0x53` (`HEADPHONE_ACCOMMODATION`) payload containing
+    /// 8-band Float32 Left & Right audiograms (250Hz..8kHz) and tone/amplification gains.
+    public static func buildAudiogramPacket(_ config: HearingHealthConfiguration) -> Data {
+        var buffer = [UInt8](repeating: 0, count: 140)
+        // Header: 04 00 04 00 53 00
+        buffer[0] = 0x04
+        buffer[1] = 0x00
+        buffer[2] = 0x04
+        buffer[3] = 0x00
+        buffer[4] = 0x53
+        buffer[5] = 0x00
+        // Enable flag & length descriptor
+        buffer[6] = (config.hearingAidEnabled || config.customTransparencyEnabled) ? 0x01 : 0x00
+        buffer[7] = 0x84 // 132-byte body
+
+        func writeFloatLE(_ value: Float, at offset: Int) {
+            guard offset + 4 <= buffer.count else { return }
+            let bits = value.bitPattern.littleEndian
+            buffer[offset]     = UInt8(bits & 0xFF)
+            buffer[offset + 1] = UInt8((bits >> 8) & 0xFF)
+            buffer[offset + 2] = UInt8((bits >> 16) & 0xFF)
+            buffer[offset + 3] = UInt8((bits >> 24) & 0xFF)
+        }
+
+        // Left 8-band audiogram (offsets 12 ..< 44)
+        for i in 0..<8 {
+            let sample = i < config.leftAudiogramdBHL.count ? config.leftAudiogramdBHL[i] : 0
+            writeFloatLE(sample, at: 12 + i * 4)
+        }
+
+        // Right 8-band audiogram (offsets 44 ..< 76)
+        for i in 0..<8 {
+            let sample = i < config.rightAudiogramdBHL.count ? config.rightAudiogramdBHL[i] : 0
+            writeFloatLE(sample, at: 44 + i * 4)
+        }
+
+        // Amplification, Balance, Tone, Ambient Noise Reduction (offsets 76 ..< 92)
+        writeFloatLE(config.amplification, at: 76)
+        writeFloatLE(config.balance, at: 80)
+        writeFloatLE(config.tone, at: 84)
+        writeFloatLE(config.ambientNoiseReduction, at: 88)
+        buffer[92] = config.conversationBoostEnabled ? 0x01 : 0x00
+
+        return Data(buffer)
+    }
+
+    // MARK: - ATT over L2CAP (PSM 0x001F) PDUs
+
+    /// Builds an ATT Read Request PDU (`0x0A <handle_lo> 0x00`) for L2CAP PSM 31.
+    public static func attReadPDU(handle: ATTHandle) -> Data {
+        Data([0x0A, handle.rawValue, 0x00])
+    }
+
+    /// Builds an ATT Write Request PDU (`0x12 <handle_lo> 0x00 <payload...>`) for L2CAP PSM 31.
+    public static func attWritePDU(handle: ATTHandle, payload: Data) -> Data {
+        var data = Data([0x12, handle.rawValue, 0x00])
+        data.append(payload)
+        return data
+    }
+}

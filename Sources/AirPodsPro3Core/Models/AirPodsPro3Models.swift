@@ -1,0 +1,674 @@
+import Foundation
+
+// MARK: - AirPods Pro 3 Hardware Constants
+
+public enum AirPodsPro3Hardware {
+    public static let appleVendorID: UInt16 = 0x004C
+
+    /// AirPods Pro 3 (`AirPodsPro1,3` / `AirPods3,4`) Bluetooth Product IDs:
+    /// - `0x2027` (`Device1,8231`, BLE Proximity LE bytes `27 20`)
+    /// - `0x2028` (`Device1,8232`, BLE Proximity LE bytes `28 20`)
+    public static let productIDs: Set<UInt16> = [0x2027, 0x2028]
+
+    /// Legacy AirPods Pro 1/2 Product IDs for fallback detection
+    public static let legacyProProductIDs: Set<UInt16> = [0x200E, 0x2014, 0x2024]
+
+    /// Apple Accessory Control Protocol (AACP / AAP) over Classic Bluetooth L2CAP
+    public static let aacpL2CAPPSM: UInt16 = 0x1001 // 4097
+
+    /// ATT over L2CAP channel used for Transparency / Loud Sound Reduction / Hearing Aid
+    public static let attL2CAPPSM: UInt16 = 0x001F  // 31
+
+    /// Apple Continuity / Proximity Pairing BLE Service UUID
+    public static let aacpServiceUUID = "74EC2172-0BAD-4D01-8F77-997B2BE0722A"
+
+    /// Model Part Numbers
+    public static let rightBudModel = "A3063"
+    public static let leftBudModel = "A3064"
+    public static let setModel = "A3065"
+    public static let magSafeCaseModel = "A3122"
+}
+
+// MARK: - AirPods Pro 3 Capabilities (AACP Feature IDs)
+
+public enum AirPodsPro3Capability: UInt8, CaseIterable, Sendable, Codable {
+    case listeningMode          = 0x01
+    case anc                    = 0x02
+    case transparency           = 0x03
+    case headTracking           = 0x0E
+    case adaptiveAudio          = 0x13
+    case conversationDetect     = 0x14
+    case adaptiveVolume         = 0x15
+    case hearingAid             = 0x16
+    case loudSoundReduction     = 0x1B
+    case sleepDetection         = 0x21
+    case cameraControl          = 0x23
+    case farFieldUplink         = 0x25
+    case heartRateMonitor       = 0x26
+    case hearingProtectionPPE   = 0x28
+    case caseSpeakerVolume      = 0x29
+    case farFieldUplinkModern   = 0x36
+    case headGesturesBobble     = 0xF0
+}
+
+// MARK: - Listening Mode (AACP Control 0x0D / CBClassicPeer.listeningMode)
+
+public enum ListeningMode: UInt8, CaseIterable, Codable, Sendable, Identifiable {
+    case off          = 0x01
+    case anc          = 0x02
+    case transparency = 0x03
+    case adaptive     = 0x04
+
+    public var id: UInt8 { rawValue }
+
+    public var title: String {
+        switch self {
+        case .off: return "Off"
+        case .anc: return "Noise Cancellation"
+        case .transparency: return "Transparency"
+        case .adaptive: return "Adaptive"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .off: return "Off"
+        case .anc: return "ANC"
+        case .transparency: return "Transparency"
+        case .adaptive: return "Adaptive"
+        }
+    }
+
+    public var systemSymbolName: String {
+        switch self {
+        case .off: return "person.fill.xmark"
+        case .anc: return "person.crop.circle.badge.minus"
+        case .transparency: return "person.wave.2.fill"
+        case .adaptive: return "waveform.badge.magnifyingglass"
+        }
+    }
+}
+
+public enum MicrophoneMode: UInt8, CaseIterable, Codable, Sendable, Identifiable {
+    case automatic   = 0
+    case alwaysLeft  = 1
+    case alwaysRight = 2
+
+    public var id: UInt8 { rawValue }
+
+    public var title: String {
+        switch self {
+        case .automatic: return "Automatically Switch AirPods"
+        case .alwaysLeft: return "Always Left AirPod"
+        case .alwaysRight: return "Always Right AirPod"
+        }
+    }
+}
+
+// MARK: - AACP Control Command Identifiers (Opcode 0x09)
+
+public enum AACPControlCommandID: UInt8, Sendable {
+    case micMode                   = 0x01
+    case inEarDetection            = 0x0A
+    case listeningMode             = 0x0D
+    case doubleTapLeft             = 0x0E
+    case doubleTapRight            = 0x0F
+    case ownershipTo               = 0x14
+    case listeningModeCycleMask    = 0x1A
+    case oneBudANCMode             = 0x1B
+    case stemClickSpeed            = 0x17
+    case stemPressAndHoldDuration  = 0x18
+    case volumeSwipeLength         = 0x23
+    case callManagementConfig      = 0x24
+    case volumeSwipeConfig         = 0x25
+    case adaptiveVolumeConfig      = 0x26
+    case conversationDetectConfig  = 0x28
+    case hearingAidConfig          = 0x2C
+    case autoANCStrength           = 0x2E
+    case hpsGainSwipe              = 0x2F
+    case hrmState                  = 0x30
+    case inCaseToneConfig          = 0x31
+    case siriMultitoneConfig       = 0x32
+    case allowOffListeningMode     = 0x34
+    case sleepDetectionConfig      = 0x35
+    case allowAutoConnect          = 0x36
+    case ppeToggleConfig           = 0x37
+    case ppeCapLevelConfig         = 0x38
+    case rawGesturesConfig         = 0x39
+    case inCaseToneVolume          = 0x40
+}
+
+// MARK: - Heart Rate Monitoring (RTBuddy Service 0x13)
+
+public enum EarSide: UInt8, Codable, Sendable {
+    case unknown = 0
+    case left    = 1
+    case right   = 2
+
+    public var label: String {
+        switch self {
+        case .unknown: return "Auto"
+        case .left: return "Left"
+        case .right: return "Right"
+        }
+    }
+}
+
+public struct HeartRateSample: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var bpm: Int
+    public var confidence: Int
+    public var statusByte: UInt8
+    public var phaseByte: UInt8
+    public var sensorSide: EarSide
+    public var timestamp: Date
+
+    public init(
+        id: UUID = UUID(),
+        bpm: Int,
+        confidence: Int,
+        statusByte: UInt8 = 0,
+        phaseByte: UInt8 = 0,
+        sensorSide: EarSide,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.bpm = bpm
+        self.confidence = confidence
+        self.statusByte = statusByte
+        self.phaseByte = phaseByte
+        self.sensorSide = sensorSide
+        self.timestamp = timestamp
+    }
+}
+
+// MARK: - Stem Press & Head Gesture Events
+
+public enum StemPressType: UInt8, Codable, Sendable {
+    case singlePress = 0x05
+    case doublePress = 0x06
+    case triplePress = 0x07
+    case longPress   = 0x08
+
+    public var label: String {
+        switch self {
+        case .singlePress: return "Single Press"
+        case .doublePress: return "Double Press"
+        case .triplePress: return "Triple Press"
+        case .longPress: return "Press & Hold"
+        }
+    }
+}
+
+public enum HeadGestureType: String, Codable, Sendable {
+    case nodYes = "Nod (Yes)"
+    case shakeNo = "Shake (No)"
+}
+
+// MARK: - Hearing Health & 8-Band Audiogram
+
+public struct HearingHealthConfiguration: Codable, Sendable, Equatable {
+    public static let frequenciesHz: [Int] = [250, 500, 1000, 2000, 3000, 4000, 6000, 8000]
+
+    public var hearingAidEnabled: Bool
+    public var ppeHearingProtectionEnabled: Bool
+    public var ppeCapLeveldB: Int
+    public var loudSoundReductionEnabled: Bool
+    public var customTransparencyEnabled: Bool
+    public var amplification: Float
+    public var balance: Float
+    public var tone: Float
+    public var ambientNoiseReduction: Float
+    public var conversationBoostEnabled: Bool
+    public var leftAudiogramdBHL: [Float]
+    public var rightAudiogramdBHL: [Float]
+
+    public init(
+        hearingAidEnabled: Bool = false,
+        ppeHearingProtectionEnabled: Bool = true,
+        ppeCapLeveldB: Int = 85,
+        loudSoundReductionEnabled: Bool = true,
+        customTransparencyEnabled: Bool = false,
+        amplification: Float = 0.25,
+        balance: Float = 0.0,
+        tone: Float = 0.15,
+        ambientNoiseReduction: Float = 0.40,
+        conversationBoostEnabled: Bool = false,
+        leftAudiogramdBHL: [Float] = [10, 12, 15, 18, 22, 25, 24, 20],
+        rightAudiogramdBHL: [Float] = [10, 10, 14, 16, 20, 24, 22, 18]
+    ) {
+        self.hearingAidEnabled = hearingAidEnabled
+        self.ppeHearingProtectionEnabled = ppeHearingProtectionEnabled
+        self.ppeCapLeveldB = ppeCapLeveldB
+        self.loudSoundReductionEnabled = loudSoundReductionEnabled
+        self.customTransparencyEnabled = customTransparencyEnabled
+        self.amplification = amplification
+        self.balance = balance
+        self.tone = tone
+        self.ambientNoiseReduction = ambientNoiseReduction
+        self.conversationBoostEnabled = conversationBoostEnabled
+        self.leftAudiogramdBHL = leftAudiogramdBHL
+        self.rightAudiogramdBHL = rightAudiogramdBHL
+    }
+}
+
+// MARK: - Complete Device & Widget State (Shared with WidgetKit)
+
+public enum WidgetBudGroupingMode: String, Codable, CaseIterable, Sendable {
+    case automatic = "Automatic"
+    case alwaysCombined = "Combined"
+    case alwaysSplit = "Split L / R"
+}
+
+public struct AirPodsPro3State: Codable, Sendable, Equatable {
+    public var deviceName: String
+    public var macAddress: String
+    public var productID: UInt16
+    public var firmwareVersion: String
+    public var caseFirmwareVersion: String
+    public var serialNumber: String
+    public var leftSerialNumber: String
+    public var rightSerialNumber: String
+    public var isConnected: Bool
+    public var isSimulatedHardware: Bool
+
+    // 1% Granularity Battery Telemetry + 80% Charge Limit Detection
+    public var leftBattery: Int          // 0...100, or -1 if unavailable
+    public var rightBattery: Int         // 0...100, or -1 if unavailable
+    public var caseBattery: Int          // 0...100, or -1 if unavailable
+    public var isLeftCharging: Bool
+    public var isRightCharging: Bool
+    public var isCaseCharging: Bool
+    public var isLeftPausedAt80: Bool
+    public var isRightPausedAt80: Bool
+    public var isCasePausedAt80: Bool
+    public var isLeftInEar: Bool
+    public var isRightInEar: Bool
+    public var isLeftInCase: Bool
+    public var isRightInCase: Bool
+    public var isCaseLidOpen: Bool
+    public var isCaseBeaconActive: Bool
+
+    // Host Mac Battery for 1:1 macOS Sequoia Batteries Widget
+    public var macName: String
+    public var macBattery: Int
+    public var isMacCharging: Bool
+    public var isMacOnACPower: Bool
+    public var isMacPausedAt80: Bool
+
+    // AirPods Pro 3 Controls & Settings
+    public var listeningMode: ListeningMode
+    public var listeningModeConfigsMask: UInt32 // Bitmask of cycle modes
+    public var inEarDetectionEnabled: Bool
+    public var microphoneMode: MicrophoneMode
+    public var automaticConnectionEnabled: Bool
+    public var adaptiveNoiseStrength: Int
+    public var conversationalAwarenessEnabled: Bool
+    public var isConversationDuckingActive: Bool
+    public var personalizedVolumeEnabled: Bool
+    public var allowOffListeningMode: Bool
+    public var oneBudANCEnabled: Bool
+    public var sleepDetectionEnabled: Bool
+    public var isUserAsleepDetected: Bool
+    public var headGesturesEnabled: Bool
+    public var caseChargingSoundsEnabled: Bool
+    public var caseToneVolume: Int
+    public var cameraRemoteStemEnabled: Bool
+
+    // Heart Rate Monitoring
+    public var heartRateMonitoringEnabled: Bool
+    public var latestHeartRate: HeartRateSample?
+    public var heartRateHistory: [HeartRateSample]
+
+    // Hearing Health
+    public var hearingHealth: HearingHealthConfiguration
+
+    // Widget Preferences
+    public var widgetBudGroupingMode: WidgetBudGroupingMode
+    public var lastUpdated: Date
+
+    public init(
+        deviceName: String = "AirPods Pro³",
+        macAddress: String = "F8:1E:49:B0:31:96",
+        productID: UInt16 = 0x2027,
+        firmwareVersion: String = "9B45a",
+        caseFirmwareVersion: String = "90.1.45",
+        serialNumber: String = "NWDK9VGYYJ",
+        leftSerialNumber: String = "GMVHTL28HT60000UHZ",
+        rightSerialNumber: String = "GMPHTN29CAJ0000UHY",
+        isConnected: Bool = true,
+        isSimulatedHardware: Bool = false,
+        leftBattery: Int = 53,
+        rightBattery: Int = 42,
+        caseBattery: Int = 66,
+        isLeftCharging: Bool = false,
+        isRightCharging: Bool = false,
+        isCaseCharging: Bool = false,
+        isLeftPausedAt80: Bool = false,
+        isRightPausedAt80: Bool = false,
+        isCasePausedAt80: Bool = false,
+        isLeftInEar: Bool = true,
+        isRightInEar: Bool = true,
+        isLeftInCase: Bool = false,
+        isRightInCase: Bool = false,
+        isCaseLidOpen: Bool = false,
+        isCaseBeaconActive: Bool = true,
+        macName: String = Host.current().localizedName ?? "MacBook Pro",
+        macBattery: Int = 80,
+        isMacCharging: Bool = false,
+        isMacOnACPower: Bool = true,
+        isMacPausedAt80: Bool = true,
+        listeningMode: ListeningMode = .anc,
+        listeningModeConfigsMask: UInt32 = 0x0E,
+        inEarDetectionEnabled: Bool = true,
+        microphoneMode: MicrophoneMode = .automatic,
+        automaticConnectionEnabled: Bool = true,
+        adaptiveNoiseStrength: Int = 65,
+        conversationalAwarenessEnabled: Bool = true,
+        isConversationDuckingActive: Bool = false,
+        personalizedVolumeEnabled: Bool = true,
+        allowOffListeningMode: Bool = true,
+        oneBudANCEnabled: Bool = true,
+        sleepDetectionEnabled: Bool = true,
+        isUserAsleepDetected: Bool = false,
+        headGesturesEnabled: Bool = true,
+        caseChargingSoundsEnabled: Bool = true,
+        caseToneVolume: Int = 75,
+        cameraRemoteStemEnabled: Bool = true,
+        heartRateMonitoringEnabled: Bool = false,
+        latestHeartRate: HeartRateSample? = nil,
+        heartRateHistory: [HeartRateSample] = [],
+        hearingHealth: HearingHealthConfiguration = HearingHealthConfiguration(),
+        widgetBudGroupingMode: WidgetBudGroupingMode = .automatic,
+        lastUpdated: Date = Date()
+    ) {
+        self.deviceName = deviceName
+        self.macAddress = macAddress
+        self.productID = productID
+        self.firmwareVersion = firmwareVersion
+        self.caseFirmwareVersion = caseFirmwareVersion
+        self.serialNumber = serialNumber
+        self.leftSerialNumber = leftSerialNumber
+        self.rightSerialNumber = rightSerialNumber
+        self.isConnected = isConnected
+        self.isSimulatedHardware = isSimulatedHardware
+        self.leftBattery = leftBattery
+        self.rightBattery = rightBattery
+        self.caseBattery = caseBattery
+        self.isLeftCharging = isLeftCharging
+        self.isRightCharging = isRightCharging
+        self.isCaseCharging = isCaseCharging
+        self.isLeftPausedAt80 = isLeftPausedAt80
+        self.isRightPausedAt80 = isRightPausedAt80
+        self.isCasePausedAt80 = isCasePausedAt80
+        self.isLeftInEar = isLeftInEar
+        self.isRightInEar = isRightInEar
+        self.isLeftInCase = isLeftInCase
+        self.isRightInCase = isRightInCase
+        self.isCaseLidOpen = isCaseLidOpen
+        self.isCaseBeaconActive = isCaseBeaconActive
+        self.macName = macName
+        self.macBattery = macBattery
+        self.isMacCharging = isMacCharging
+        self.isMacOnACPower = isMacOnACPower
+        self.isMacPausedAt80 = isMacPausedAt80
+        self.listeningMode = listeningMode
+        self.listeningModeConfigsMask = listeningModeConfigsMask
+        self.inEarDetectionEnabled = inEarDetectionEnabled
+        self.microphoneMode = microphoneMode
+        self.automaticConnectionEnabled = automaticConnectionEnabled
+        self.adaptiveNoiseStrength = adaptiveNoiseStrength
+        self.conversationalAwarenessEnabled = conversationalAwarenessEnabled
+        self.isConversationDuckingActive = isConversationDuckingActive
+        self.personalizedVolumeEnabled = personalizedVolumeEnabled
+        self.allowOffListeningMode = allowOffListeningMode
+        self.oneBudANCEnabled = oneBudANCEnabled
+        self.sleepDetectionEnabled = sleepDetectionEnabled
+        self.isUserAsleepDetected = isUserAsleepDetected
+        self.headGesturesEnabled = headGesturesEnabled
+        self.caseChargingSoundsEnabled = caseChargingSoundsEnabled
+        self.caseToneVolume = caseToneVolume
+        self.cameraRemoteStemEnabled = cameraRemoteStemEnabled
+        self.heartRateMonitoringEnabled = heartRateMonitoringEnabled
+        self.latestHeartRate = latestHeartRate
+        self.heartRateHistory = heartRateHistory
+        self.hearingHealth = hearingHealth
+        self.widgetBudGroupingMode = widgetBudGroupingMode
+        self.lastUpdated = lastUpdated
+    }
+
+    /// Determines whether the macOS Sequoia Battery widget should render a single
+    /// combined `airpods.pro.gen3` ring or split `airpods.pro.gen3.left` / `.right` rings.
+    /// Splits automatically whenever one bud is in the case/charging while the other is in the ear,
+    /// or when Left and Right battery differ by >= 4%.
+    public var shouldDisplayCombinedBudsRing: Bool {
+        switch widgetBudGroupingMode {
+        case .alwaysCombined:
+            return leftBattery >= 0 || rightBattery >= 0
+        case .alwaysSplit:
+            return false
+        case .automatic:
+            guard leftBattery >= 0, rightBattery >= 0 else { return false }
+            if isLeftCharging != isRightCharging { return false }
+            if isLeftInCase != isRightInCase { return false }
+            return abs(leftBattery - rightBattery) < 10
+        }
+    }
+
+    public var combinedBudsBattery: Int {
+        if leftBattery >= 0 && rightBattery >= 0 {
+            return min(leftBattery, rightBattery)
+        }
+        return max(leftBattery, rightBattery)
+    }
+
+    public var isCombinedBudsCharging: Bool {
+        isLeftCharging || isRightCharging
+    }
+
+    public var isCombinedBudsPausedAt80: Bool {
+        isLeftPausedAt80 || isRightPausedAt80
+    }
+
+    /// Clean human-readable placement summary (e.g. "Left in Ear · Right in Case")
+    public var placementSummary: String {
+        guard isConnected else { return "Disconnected" }
+        if isLeftInEar && isRightInEar {
+            return "Both in Ears · \(listeningMode.title)"
+        } else if isLeftInEar && (isRightInCase || isRightCharging) {
+            return "Left in Ear · Right in Case"
+        } else if isRightInEar && (isLeftInCase || isLeftCharging) {
+            return "Right in Ear · Left in Case"
+        } else if isLeftInEar {
+            return "Left in Ear"
+        } else if isRightInEar {
+            return "Right in Ear"
+        } else if isLeftCharging && isRightCharging {
+            return "Both Charging in Case"
+        }
+        return "Connected · \(listeningMode.title)"
+    }
+}
+
+// MARK: - Widget Ring Item Model
+
+public enum SequoiaWidgetGlyphKind: String, Codable, Sendable {
+    case macBookPro
+    case airPodsPro3Combined
+    case airPodsPro3Left
+    case airPodsPro3Right
+    case airPodsPro3Case
+    case emptySlot
+}
+
+public struct SequoiaBatteryRingItem: Identifiable, Sendable, Equatable {
+    public var id: String
+    public var title: String
+    public var shortTitle: String
+    public var statusText: String
+    public var percentage: Int
+    public var isCharging: Bool
+    public var isPausedAt80: Bool
+    public var isOnACPower: Bool
+    public var glyph: SequoiaWidgetGlyphKind
+    public var sideBadge: String? // "L" or "R" when split
+
+    public init(
+        id: String,
+        title: String,
+        shortTitle: String? = nil,
+        statusText: String = "",
+        percentage: Int,
+        isCharging: Bool,
+        isPausedAt80: Bool = false,
+        isOnACPower: Bool = false,
+        glyph: SequoiaWidgetGlyphKind,
+        sideBadge: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.shortTitle = shortTitle ?? title
+        self.statusText = statusText
+        self.percentage = percentage
+        self.isCharging = isCharging
+        self.isPausedAt80 = isPausedAt80
+        self.isOnACPower = isOnACPower
+        self.glyph = glyph
+        self.sideBadge = sideBadge
+    }
+}
+
+extension AirPodsPro3State {
+    /// Builds the 4-slot array rendered by the 1:1 macOS Sequoia Battery Widget
+    /// (`systemSmall` 2x2 grid, `systemMedium` 1x4 horizontal row, and `systemLarge` list).
+    public func buildSequoiaWidgetRingItems() -> [SequoiaBatteryRingItem] {
+        let macStatus: String = {
+            if isMacCharging { return "Charging" }
+            if isMacPausedAt80 { return "Held at 80% (On Adapter)" }
+            if isMacOnACPower { return "Plugged In" }
+            return "On Battery"
+        }()
+
+        var items: [SequoiaBatteryRingItem] = [
+            SequoiaBatteryRingItem(
+                id: "mac",
+                title: macName,
+                shortTitle: "Mac",
+                statusText: macStatus,
+                percentage: max(0, min(100, macBattery)),
+                isCharging: isMacCharging,
+                isPausedAt80: isMacPausedAt80,
+                isOnACPower: isMacOnACPower,
+                glyph: .macBookPro
+            )
+        ]
+
+        if isConnected || isCaseBeaconActive {
+            if shouldDisplayCombinedBudsRing && combinedBudsBattery >= 0 {
+                let status: String = {
+                    if isCombinedBudsCharging { return "Charging" }
+                    if isCombinedBudsPausedAt80 { return "Charged to 80% Limit" }
+                    if isLeftInEar && isRightInEar { return "In Ears" }
+                    return "Connected"
+                }()
+                items.append(
+                    SequoiaBatteryRingItem(
+                        id: "app3-combined",
+                        title: deviceName,
+                        shortTitle: "AirPods Pro³",
+                        statusText: status,
+                        percentage: combinedBudsBattery,
+                        isCharging: isCombinedBudsCharging,
+                        isPausedAt80: isCombinedBudsPausedAt80,
+                        isOnACPower: isCombinedBudsCharging || isCombinedBudsPausedAt80,
+                        glyph: .airPodsPro3Combined
+                    )
+                )
+            } else {
+                if leftBattery >= 0 {
+                    let leftStatus: String = {
+                        if isLeftCharging { return "Charging in Case" }
+                        if isLeftPausedAt80 { return "Held at 80% Limit" }
+                        if isLeftInEar { return "In Ear" }
+                        if isLeftInCase { return "In Case" }
+                        return "Connected"
+                    }()
+                    items.append(
+                        SequoiaBatteryRingItem(
+                            id: "app3-left",
+                            title: "\(deviceName) 🅛",
+                            shortTitle: "Left",
+                            statusText: leftStatus,
+                            percentage: leftBattery,
+                            isCharging: isLeftCharging,
+                            isPausedAt80: isLeftPausedAt80,
+                            isOnACPower: isLeftCharging || isLeftPausedAt80,
+                            glyph: .airPodsPro3Left,
+                            sideBadge: "L"
+                        )
+                    )
+                }
+                if rightBattery >= 0 {
+                    let rightStatus: String = {
+                        if isRightCharging { return "Charging in Case" }
+                        if isRightPausedAt80 { return "Held at 80% Limit" }
+                        if isRightInEar { return "In Ear" }
+                        if isRightInCase { return "In Case" }
+                        return "Connected"
+                    }()
+                    items.append(
+                        SequoiaBatteryRingItem(
+                            id: "app3-right",
+                            title: "\(deviceName) 🅡",
+                            shortTitle: "Right",
+                            statusText: rightStatus,
+                            percentage: rightBattery,
+                            isCharging: isRightCharging,
+                            isPausedAt80: isRightPausedAt80,
+                            isOnACPower: isRightCharging || isRightPausedAt80,
+                            glyph: .airPodsPro3Right,
+                            sideBadge: "R"
+                        )
+                    )
+                }
+            }
+
+            if caseBattery >= 0 {
+                let caseStatus: String = {
+                    if isCaseCharging { return "Charging" }
+                    if isCasePausedAt80 { return "Held at 80% Limit" }
+                    return "MagSafe Case"
+                }()
+                items.append(
+                    SequoiaBatteryRingItem(
+                        id: "app3-case",
+                        title: "AirPods Case",
+                        shortTitle: "Case",
+                        statusText: caseStatus,
+                        percentage: caseBattery,
+                        isCharging: isCaseCharging,
+                        isPausedAt80: isCasePausedAt80,
+                        isOnACPower: isCaseCharging || isCasePausedAt80,
+                        glyph: .airPodsPro3Case
+                    )
+                )
+            }
+        }
+
+        while items.count < 4 {
+            items.append(
+                SequoiaBatteryRingItem(
+                    id: "empty-\(items.count)",
+                    title: "",
+                    shortTitle: "",
+                    statusText: "",
+                    percentage: 0,
+                    isCharging: false,
+                    glyph: .emptySlot
+                )
+            )
+        }
+
+        return Array(items.prefix(4))
+    }
+}
