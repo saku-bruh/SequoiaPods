@@ -8,6 +8,10 @@ struct SequoiaPodsApp: App {
 
     init() {
         _ = AirPodsPro3BluetoothManager.shared
+        let showInDock = UserDefaults.standard.bool(forKey: "sequoiapods_show_dock_icon")
+        DispatchQueue.main.async {
+            NSApp?.setActivationPolicy(showInDock ? .regular : .accessory)
+        }
     }
 
     @MainActor
@@ -36,11 +40,6 @@ struct SequoiaPodsApp: App {
     }()
 
     var body: some Scene {
-        Window("SequoiaPods", id: "studio") {
-            MainDashboardView(manager: btManager)
-        }
-        .windowResizability(.contentSize)
-
         MenuBarExtra {
             MenuBarPopoverView(manager: btManager)
         } label: {
@@ -53,6 +52,11 @@ struct SequoiaPodsApp: App {
             }
         }
         .menuBarExtraStyle(.window)
+
+        Window("SequoiaPods", id: "studio") {
+            MainDashboardView(manager: btManager)
+        }
+        .windowResizability(.contentSize)
     }
 
     private var activeEarbudBattery: Int {

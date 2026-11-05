@@ -5,6 +5,7 @@ import WidgetKit
 
 public struct MainDashboardView: View {
     @ObservedObject var manager: AirPodsPro3BluetoothManager
+    @AppStorage("sequoiapods_show_dock_icon") private var showDockIcon: Bool = false
 
     public init(manager: AirPodsPro3BluetoothManager) {
         self.manager = manager
@@ -133,6 +134,21 @@ public struct MainDashboardView: View {
                             .labelsHidden()
                             .frame(width: 215)
                         }
+                        Divider()
+
+                        settingToggleRow(
+                            "Show Icon in Dock",
+                            isOn: Binding(
+                                get: { showDockIcon },
+                                set: { enabled in
+                                    showDockIcon = enabled
+                                    NSApp.setActivationPolicy(enabled ? .regular : .accessory)
+                                    if enabled {
+                                        NSApp.activate(ignoringOtherApps: true)
+                                    }
+                                }
+                            )
+                        )
                     }
                 }
 
