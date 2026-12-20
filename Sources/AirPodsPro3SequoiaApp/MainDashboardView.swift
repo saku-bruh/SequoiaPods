@@ -175,7 +175,7 @@ public struct MainDashboardView: View {
                         if manager.aacpSessionPhase.isActive {
                             Divider()
 
-                            // Customize Adaptive Audio Slider (Less Noise [100] · Default [50] · More Noise [0])
+                            // Customize Adaptive Audio Slider (More Noise [0] · Default [50] · Less Noise [100])
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     Text("Customize Adaptive Audio")

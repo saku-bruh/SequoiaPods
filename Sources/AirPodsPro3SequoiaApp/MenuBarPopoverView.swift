@@ -1,4 +1,5 @@
 import AirPodsPro3Core
+import AppKit
 import SwiftUI
 
 public struct MenuBarPopoverView: View {
@@ -636,19 +637,21 @@ public struct SequoiaVolumeSlider: View {
     }
 }
 
-// MARK: - Apple-Style "Customize Adaptive Audio" Slider (Less Noise · Default · More Noise)
+// MARK: - Apple-Style "Customize Adaptive Audio" Slider (More Noise · Default · Less Noise)
 //
 // Wire byte on AACP 0x2E (`AUTO_ANC_STRENGTH`):
-//   100 (0x64) = Less Noise (left end, maximum Auto-ANC)
+//     0 (0x00) = More Noise (left end, Transparency icon, minimum Auto-ANC)
 //    50 (0x32) = Default (center detent)
-//     0 (0x00) = More Noise (right end, lets in more external sound)
+//   100 (0x64) = Less Noise (right end, ANC icon, maximum Auto-ANC)
 
 public struct SequoiaAdaptiveSlider: View {
     public let ancStrength: Int
     public let showHeader: Bool
     public let onChange: (Int, Bool) -> Void
 
-    @State private var localNoisePos: Double? = nil
+    @State private var localStrength: Double? = nil
+    @State private var isDragging: Bool = false
+    @State private var lastHapticDetent: Int? = nil
 
     public init(
         ancStrength: Int,
@@ -660,29 +663,44 @@ public struct SequoiaAdaptiveSlider: View {
         self.onChange = onChange
     }
 
-    /// Visual position `0...100`: `0` = Less Noise (left), `50` = Default (center), `100` = More Noise (right).
-    private var displayedNoisePos: Double {
-        localNoisePos ?? Double(max(0, min(100, 100 - ancStrength)))
-    }
-
-    private var displayedANCStrength: Int {
-        max(0, min(100, 100 - Int(displayedNoisePos.rounded())))
+    /// Visual position `0...100`: `0` = More Noise (left), `50` = Default (center), `100` = Less Noise (right).
+    private var displayedStrength: Double {
+        localStrength ?? Double(max(0, min(100, ancStrength)))
     }
 
     private var positionLabel: String {
-        let pos = Int(displayedNoisePos.rounded())
-        if pos <= 2 { return "Less Noise" }
-        if (48...52).contains(pos) { return "Default" }
-        if pos >= 98 { return "More Noise" }
-        return pos < 50 ? "Less Noise (\(displayedANCStrength)%)" : "More Noise (\(displayedANCStrength)%)"
+        let strength = Int(displayedStrength.rounded())
+        if strength <= 2 { return "More Noise" }
+        if (48...52).contains(strength) { return "Default" }
+        if strength >= 98 { return "Less Noise" }
+        return strength < 50 ? "More Noise (\(strength)%)" : "Less Noise (\(strength)%)"
     }
 
-    private func snapNoisePosition(_ raw: Double) -> Double {
+    private func snapStrength(_ raw: Double) -> Double {
         let clamped = max(0, min(100, raw))
         if clamped <= 3.5 { return 0 }
         if abs(clamped - 50) <= 3.5 { return 50 }
         if clamped >= 96.5 { return 100 }
         return clamped.rounded()
+    }
+
+    private func detentFor(_ value: Int) -> Int? {
+        if value == 0 || value == 50 || value == 100 {
+            return value
+        }
+        return nil
+    }
+
+    private func fireDetentHaptic() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+
+    private func selectPreset(_ targetANC: Int) {
+        if ancStrength != targetANC {
+            fireDetentHaptic()
+        }
+        localStrength = nil
+        onChange(targetANC, true)
     }
 
     public var body: some View {
@@ -699,23 +717,22 @@ public struct SequoiaAdaptiveSlider: View {
             }
 
             HStack(spacing: 8) {
+                // Left: More Noise (Transparency icon) -> 0x00
                 Button {
-                    localNoisePos = nil
-                    onChange(100, true)
+                    selectPreset(0)
                 } label: {
-                    Image(systemName: "speaker.wave.1.fill")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(displayedNoisePos <= 2 ? Color.primary : Color.secondary)
-                        .frame(width: 14, height: 14)
+                    PrivateSystemSymbolView(name: "person.and.background.dotted", size: 13.5)
+                        .foregroundStyle(displayedStrength <= 2 ? Color.primary : Color.secondary)
+                        .frame(width: 16, height: 16)
                 }
                 .buttonStyle(.plain)
-                .help("Less Noise (stronger noise reduction)")
+                .help("More Noise (closer to Transparency)")
 
                 GeometryReader { geo in
                     let thumbDiameter: CGFloat = 15
                     let thumbRadius = thumbDiameter / 2
                     let usableWidth = max(1, geo.size.width - thumbDiameter)
-                    let fraction = CGFloat(displayedNoisePos / 100.0)
+                    let fraction = CGFloat(displayedStrength / 100.0)
                     let thumbX = thumbRadius + usableWidth * fraction
                     let centerX = thumbRadius + usableWidth * 0.5
                     let fillMinX = min(centerX, thumbX)
@@ -728,7 +745,7 @@ public struct SequoiaAdaptiveSlider: View {
                             .frame(width: usableWidth, height: 4.5)
                             .position(x: geo.size.width / 2, y: geo.size.height / 2)
 
-                        // Subtle 3-point detents: Less Noise (0), Default (50), More Noise (100)
+                        // Subtle 3-point detents: More Noise (0), Default (50), Less Noise (100)
                         ForEach([0.0, 0.5, 1.0], id: \.self) { tick in
                             Capsule()
                                 .fill(Color.primary.opacity(tick == 0.5 ? 0.35 : 0.22))
@@ -760,48 +777,67 @@ public struct SequoiaAdaptiveSlider: View {
                         DragGesture(minimumDistance: 0)
                             .onChanged { value in
                                 let rawFraction = (value.location.x - thumbRadius) / usableWidth
-                                let snapped = snapNoisePosition(Double(rawFraction) * 100.0)
-                                localNoisePos = snapped
-                                onChange(100 - Int(snapped), false)
+                                let snapped = snapStrength(Double(rawFraction) * 100.0)
+                                let snappedInt = Int(snapped)
+                                let detent = detentFor(snappedInt)
+
+                                if !isDragging {
+                                    isDragging = true
+                                    // Don't buzz on grabbing the thumb where it already sits;
+                                    // do fire a single haptic click if clicking directly onto a new detent.
+                                    let initialDetent = detentFor(Int(snapStrength(Double(ancStrength))))
+                                    if let detent, detent != initialDetent {
+                                        fireDetentHaptic()
+                                    }
+                                    lastHapticDetent = detent
+                                } else if detent != lastHapticDetent {
+                                    if detent != nil {
+                                        fireDetentHaptic()
+                                    }
+                                    lastHapticDetent = detent
+                                }
+
+                                localStrength = snapped
+                                onChange(snappedInt, false)
                             }
                             .onEnded { value in
                                 let rawFraction = (value.location.x - thumbRadius) / usableWidth
-                                let snapped = snapNoisePosition(Double(rawFraction) * 100.0)
-                                localNoisePos = nil
-                                onChange(100 - Int(snapped), true)
+                                let snapped = snapStrength(Double(rawFraction) * 100.0)
+                                isDragging = false
+                                lastHapticDetent = nil
+                                localStrength = nil
+                                onChange(Int(snapped), true)
                             }
                     )
                 }
                 .frame(height: 20)
 
+                // Right: Less Noise (Noise Cancellation icon) -> 0x64
                 Button {
-                    localNoisePos = nil
-                    onChange(0, true)
+                    selectPreset(100)
                 } label: {
-                    Image(systemName: "speaker.wave.3.fill")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(displayedNoisePos >= 98 ? Color.primary : Color.secondary)
-                        .frame(width: 14, height: 14)
+                    PrivateSystemSymbolView(name: "person.closed.fill", size: 13.5)
+                        .foregroundStyle(displayedStrength >= 98 ? Color.primary : Color.secondary)
+                        .frame(width: 16, height: 16)
                 }
                 .buttonStyle(.plain)
-                .help("More Noise (lets in more ambient sound)")
+                .help("Less Noise (closer to Noise Cancellation)")
             }
 
-            // Clickable 3-preset labels matching Apple's Customize Adaptive Audio UI
+            // Clickable 3-preset labels matching iOS Adaptive Audio layout (More Noise · Default · Less Noise)
             HStack {
-                presetLabel("Less Noise", targetANC: 100, isActive: displayedNoisePos <= 2)
+                presetLabel("More Noise", targetANC: 0, isActive: displayedStrength <= 2)
                 Spacer()
-                presetLabel("Default", targetANC: 50, isActive: (48...52).contains(Int(displayedNoisePos.rounded())))
+                presetLabel("Default", targetANC: 50, isActive: (48...52).contains(Int(displayedStrength.rounded())))
                 Spacer()
-                presetLabel("More Noise", targetANC: 0, isActive: displayedNoisePos >= 98)
+                presetLabel("Less Noise", targetANC: 100, isActive: displayedStrength >= 98)
             }
         }
     }
 
     private func presetLabel(_ title: String, targetANC: Int, isActive: Bool) -> some View {
         Button {
-            localNoisePos = nil
-            onChange(targetANC, true)
+            selectPreset(targetANC)
         } label: {
             Text(title)
                 .font(.system(size: 10, weight: isActive ? .semibold : .regular))

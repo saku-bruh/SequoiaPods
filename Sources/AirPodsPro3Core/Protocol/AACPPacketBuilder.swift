@@ -106,9 +106,9 @@ public struct AACPPacketBuilder: Sendable {
 
     public static func setAdaptiveANCStrength(_ strength: Int) -> Data {
         // In AACP 0x2E (AUTO_ANC_STRENGTH):
-        // Wire 100 (0x64) = Maximum Auto-ANC ("Less Noise" — left end of Apple's slider)
+        // Wire   0 (0x00) = Minimum Auto-ANC ("More Noise" — left end, closer to Transparency)
         // Wire  50 (0x32) = Default balanced Adaptive Audio (center notch)
-        // Wire   0 (0x00) = Minimum Auto-ANC ("More Noise" — right end of Apple's slider)
+        // Wire 100 (0x64) = Maximum Auto-ANC ("Less Noise" — right end, closer to Noise Cancellation)
         let clamped = max(0, min(100, strength))
         return controlCommand(.autoANCStrength, d0: UInt8(clamped))
     }
