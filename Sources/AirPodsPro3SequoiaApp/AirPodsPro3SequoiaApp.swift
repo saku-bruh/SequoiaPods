@@ -45,7 +45,7 @@ struct SequoiaPodsApp: App {
         } label: {
             HStack(spacing: 4) {
                 Image(nsImage: Self.cachedMenuBarImage)
-                if btManager.state.isConnected, let pct = activeEarbudBattery {
+                if shouldShowMenuBarPercentage, let pct = activeEarbudBattery {
                     Text("\(pct)%")
                         .font(.system(size: 11, weight: .semibold))
                 }
@@ -57,6 +57,12 @@ struct SequoiaPodsApp: App {
             MainDashboardView(manager: btManager)
         }
         .windowResizability(.contentSize)
+    }
+
+    /// Hide the menu bar percentage immediately once disconnected OR as soon as both buds
+    /// are back inside the charging case, instead of waiting for macOS to tear down Bluetooth.
+    private var shouldShowMenuBarPercentage: Bool {
+        btManager.state.isConnected && !btManager.state.areBothBudsInCase
     }
 
     private var activeEarbudBattery: Int? {

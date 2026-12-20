@@ -51,6 +51,8 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     // Bluetooth & Sensor Handles
     private var aacpChannel: IOBluetoothL2CAPChannel?
     private var connectNotification: IOBluetoothUserNotification?
+    private var disconnectNotification: IOBluetoothUserNotification?
+    private var disconnectNotifiedAddress: String = ""
     private var powerSourceRunLoopSource: CFRunLoopSource?
 
     // Protocol State Machines & Keys
@@ -188,6 +190,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         if let dev = AirPodsHardwareSwitchController.shared.device(forAddress: state.macAddress),
            AirPodsHardwareSwitchController.isAirPodsPro3Device(dev) {
             AirPodsHardwareSwitchController.shared.bindDevice(dev)
+            registerDisconnectNotification(for: dev)
             if let name = dev.name, !name.isEmpty {
                 state.deviceName = name
             }
@@ -239,6 +242,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             guard AirPodsHardwareSwitchController.isAirPodsPro3Device(device) else { return }
 
             AirPodsHardwareSwitchController.shared.bindDevice(device)
+            self.registerDisconnectNotification(for: device)
             if !addr.isEmpty { self.state.macAddress = addr }
             if !name.isEmpty { self.state.deviceName = name }
             self.didRefreshHardwareMetadata = false
@@ -251,6 +255,39 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         }
     }
 
+    private func registerDisconnectNotification(for device: IOBluetoothDevice) {
+        let normalized = (device.addressString ?? "")
+            .replacingOccurrences(of: "-", with: ":")
+            .lowercased()
+        guard !normalized.isEmpty else { return }
+        if disconnectNotification != nil && disconnectNotifiedAddress == normalized {
+            return
+        }
+        disconnectNotification?.unregister()
+        disconnectNotification = device.register(
+            forDisconnectNotification: self,
+            selector: #selector(handleBluetoothDeviceDisconnected(_:device:))
+        )
+        disconnectNotifiedAddress = normalized
+    }
+
+    @objc nonisolated private func handleBluetoothDeviceDisconnected(
+        _ notification: IOBluetoothUserNotification?,
+        device: IOBluetoothDevice?
+    ) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.hasReceivedLiveL2CAPBattery = false
+            self.state.isConnected = false
+            self.state.isLeftInEar = false
+            self.state.isRightInEar = false
+            self.state.isConversationDuckingActive = false
+            self.state.latestHeartRate = nil
+            self.connectionStatusDescription = self.state.placementSummary
+            self.persistAndReloadWidgets()
+        }
+    }
+
     // MARK: - Live `CBClassicPeer` & `IOPowerSources` Synchronization
 
     public func pollLiveHardwareState() {
@@ -260,24 +297,39 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             includeAccessories: !hasReceivedLiveL2CAPBattery
         )
         let hasAACP = AirPodsHardwareSwitchController.shared.hasActiveAACPSocket
-        let classicConnected: Bool = {
+        let boundDevice: IOBluetoothDevice? = {
             guard let dev = AirPodsHardwareSwitchController.shared.device(forAddress: state.macAddress),
                   AirPodsHardwareSwitchController.isAirPodsPro3Device(dev) else {
-                return false
+                return nil
             }
-            return dev.isConnected()
+            return dev
         }()
+        if let boundDevice {
+            registerDisconnectNotification(for: boundDevice)
+        }
+        let classicConnected = boundDevice?.isConnected() ?? false
 
         if hasAACP {
             state.isConnected = true
-        } else if classicConnected || iokitConnected {
-            state.isConnected = true
+        } else if boundDevice != nil {
+            // Trust the live Classic Bluetooth link state over IOKit's cached Accessory Source
+            // (powerd keeps stale accessory entries for 10-30s after the case is closed).
             if classicConnected {
+                state.isConnected = true
                 AirPodsHardwareSwitchController.shared.ensureAACPChannelOpen(
                     macAddress: state.macAddress,
                     keepHeartRateOff: !state.heartRateMonitoringEnabled
                 )
+            } else {
+                hasReceivedLiveL2CAPBattery = false
+                state.isConnected = false
+                state.isLeftInEar = false
+                state.isRightInEar = false
+                state.isConversationDuckingActive = false
+                state.latestHeartRate = nil
             }
+        } else if iokitConnected {
+            state.isConnected = true
         } else {
             hasReceivedLiveL2CAPBattery = false
             state.isConnected = false
@@ -1006,7 +1058,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
     private func startLiveHardwarePollTimer() {
         pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.pollLiveHardwareState()
             }

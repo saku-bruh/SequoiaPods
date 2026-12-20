@@ -30,6 +30,11 @@ public final class SystemPermissionsAndLoginManager: ObservableObject {
     }
 
     public func refreshStatus() {
+        if SMAppService.mainApp.status == .enabled {
+            // Remove any leftover legacy LaunchAgent plist so macOS only tracks the SequoiaPods app bundle
+            // and never pops up duplicate "AirPodsPro3Sequoia" Background Items notifications.
+            try? FileManager.default.removeItem(at: launchAgentPlistURL)
+        }
         isOpenAtLoginEnabled = checkOpenAtLoginStatus()
     }
 
