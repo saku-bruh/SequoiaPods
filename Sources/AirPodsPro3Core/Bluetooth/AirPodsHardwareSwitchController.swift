@@ -495,7 +495,7 @@ public final class AirPodsHardwareSwitchController {
             bootstrapPackets.append(AACPPacketBuilder.handshakePacket)
         }
         bootstrapPackets.append(contentsOf: [
-            AACPPacketBuilder.hostCapabilitiesPacket,      // 0x4D 0x00 0xD7 (SetFeatureFlags)
+            AACPPacketBuilder.hostCapabilitiesPacket,      // 0x4D 0x00 0xFF 0x02 (macOS Sequoia FeatureFlags)
             AACPPacketBuilder.requestNotificationsPacket,  // 0x0F 0x00 FF FF FF FF
             AACPPacketBuilder.regionalHearingUnlockPacket, // 0x29 0x00 00 FF FF FF FF FF FF FF
             AACPPacketBuilder.setAllowOffListeningMode(enabled: sessionAllowOffMode),

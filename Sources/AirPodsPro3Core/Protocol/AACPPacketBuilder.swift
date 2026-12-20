@@ -50,10 +50,12 @@ public struct AACPPacketBuilder: Sendable {
         0x00, 0x00, 0x00, 0x00
     ])
 
-    /// Advertises macOS Tahoe / iOS 26 Host Feature Capabilities (Opcode 0x4D)
+    /// Advertises macOS Sequoia Host Feature Capabilities (Opcode 0x4D, feature mask 0x02FF)
+    /// matching native macOS `bluetoothd` so AirPods Pro 3 enable all H2 DSP controls
+    /// (Adaptive Audio `0x2E`, Conversational Awareness `0x28`, Personalized Volume `0x26`, etc.).
     public static let hostCapabilitiesPacket = Data([
         0x04, 0x00, 0x04, 0x00,
-        0x4D, 0x00, 0xD7, 0x00,
+        0x4D, 0x00, 0xFF, 0x02,
         0x00, 0x00, 0x00, 0x00,
         0x00, 0x00
     ])

@@ -5,6 +5,7 @@ import WidgetKit
 
 public struct MainDashboardView: View {
     @ObservedObject var manager: AirPodsPro3BluetoothManager
+    @ObservedObject private var spatialController = SpatialAudioController.shared
     @ObservedObject private var systemManager = SystemPermissionsAndLoginManager.shared
     @ObservedObject private var accentObserver = SequoiaAccentColorObserver.shared
     @AppStorage("sequoiapods_show_dock_icon") private var showDockIcon: Bool = false
@@ -67,14 +68,20 @@ public struct MainDashboardView: View {
                 .padding(12)
                 .background(cardBackground)
 
-                // Noise Control & Adaptive Audio Section
-                compactSection("Noise Control") {
+                // Noise Control & Spatial Audio Section
+                compactSection("Noise Control & Spatial Audio") {
                     VStack(alignment: .leading, spacing: 10) {
                         SequoiaListeningModeButtons(
                             listeningMode: manager.state.listeningMode,
                             allowOffMode: manager.state.allowOffListeningMode,
                             isEnabled: manager.state.canControlListeningMode,
                             onSelectMode: { mode in manager.setListeningMode(mode) }
+                        )
+
+                        SequoiaSpatialAudioCard(
+                            status: spatialController.status,
+                            isConnected: manager.state.isConnected,
+                            onSelectMode: { mode in spatialController.setMode(mode) }
                         )
 
                         Divider()
@@ -392,6 +399,7 @@ public struct MainDashboardView: View {
         .frame(width: 440, height: 580)
         .onAppear {
             manager.pollLiveHardwareState()
+            spatialController.configure(macAddress: manager.state.macAddress)
             systemManager.refreshStatus()
         }
     }

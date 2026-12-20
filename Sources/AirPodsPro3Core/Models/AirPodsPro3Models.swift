@@ -113,6 +113,60 @@ public enum MicrophoneMode: UInt8, CaseIterable, Codable, Sendable, Identifiable
     }
 }
 
+// MARK: - Native macOS Spatial Audio (`BTAudioHALPlugin` CoreAudio HAL)
+
+public enum SpatialAudioMode: String, CaseIterable, Codable, Sendable, Identifiable {
+    case off         = "Off"
+    case fixed       = "Fixed"
+    case headTracked = "Head Tracked"
+
+    public var id: String { rawValue }
+}
+
+public struct SpatialAudioStatus: Equatable, Sendable {
+    public var isSupported: Bool
+    public var isAvailable: Bool
+    public var isMultichannel: Bool
+    public var isHeadTrackingAvailable: Bool
+    public var isHeadTrackingDisabledByAccessibility: Bool
+    public var mode: SpatialAudioMode
+    public var channelCount: Int
+    public var formatLabel: String?
+
+    public init(
+        isSupported: Bool = false,
+        isAvailable: Bool = false,
+        isMultichannel: Bool = false,
+        isHeadTrackingAvailable: Bool = false,
+        isHeadTrackingDisabledByAccessibility: Bool = false,
+        mode: SpatialAudioMode = .off,
+        channelCount: Int = 0,
+        formatLabel: String? = nil
+    ) {
+        self.isSupported = isSupported
+        self.isAvailable = isAvailable
+        self.isMultichannel = isMultichannel
+        self.isHeadTrackingAvailable = isHeadTrackingAvailable
+        self.isHeadTrackingDisabledByAccessibility = isHeadTrackingDisabledByAccessibility
+        self.mode = mode
+        self.channelCount = channelCount
+        self.formatLabel = formatLabel
+    }
+
+    public var sectionTitle: String {
+        guard isAvailable else { return "Spatial Audio" }
+        return isMultichannel ? "Spatial Audio" : "Spatialize Stereo"
+    }
+
+    public var statusSubtitle: String {
+        guard isAvailable else { return "Not Playing" }
+        if let formatLabel, !formatLabel.isEmpty {
+            return formatLabel
+        }
+        return isMultichannel ? "Multichannel" : "Stereo"
+    }
+}
+
 // MARK: - AACP Control Command Identifiers (Opcode 0x09)
 
 public enum AACPControlCommandID: UInt8, Sendable {

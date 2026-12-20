@@ -63,11 +63,13 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     private var preDuckVolume: Float32?
     private var pollTimer: Timer?
     private var lastUserModeChangeTime: Date = .distantPast
+    private var lastUserConversationalChangeTime: Date = .distantPast
     private var lastWidgetReloadSignature: String = ""
     private var hasReceivedLiveL2CAPBattery: Bool = false
     private var lastBLELidClosedTime: Date = .distantPast
     private var pendingAdaptiveSendWorkItem: DispatchWorkItem?
     private var pendingAdaptivePersistWorkItem: DispatchWorkItem?
+    private var pendingConversationalAwareness: Bool?
     private var blePeekCentral: CBCentralManager?
     private var lastBLEPeekTime: Date = .distantPast
     private var logStreamProcess: Process?
@@ -159,6 +161,12 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             guard let self else { return }
             self.aacpSessionPhase = phase
             self.advancedSessionActive = (phase != .inactive && phase != .restoring)
+            if phase.isActive, let pendingCA = self.pendingConversationalAwareness {
+                self.pendingConversationalAwareness = nil
+                self.setConversationalAwareness(pendingCA)
+            } else if !phase.isActive && !phase.isInFlight {
+                self.pendingConversationalAwareness = nil
+            }
             if !phase.isActive && self.state.heartRateMonitoringEnabled {
                 self.state.heartRateMonitoringEnabled = false
                 self.state.latestHeartRate = nil
@@ -242,6 +250,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         }
 
         refreshHardwareMetadataIfNeeded()
+        SpatialAudioController.shared.configure(macAddress: state.macAddress)
         connectionStatusDescription = state.placementSummary
         persistAndReloadWidgets()
     }
@@ -271,6 +280,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             }
             self.didRefreshHardwareMetadata = false
             self.refreshHardwareMetadataIfNeeded()
+            SpatialAudioController.shared.configure(macAddress: addr.isEmpty ? self.state.macAddress : addr)
             _ = AirPodsHardwareSwitchController.setAsDefaultCoreAudioOutputDevice(
                 macAddress: addr.isEmpty ? self.state.macAddress : addr,
                 deviceName: name.isEmpty ? self.state.deviceName : name
@@ -311,12 +321,14 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                 self.endAdvancedSession(reconnect: false, resetLink: false)
             }
             self.hasReceivedLiveL2CAPBattery = false
+            self.preDuckVolume = nil
             self.state.isConnected = false
             self.state.isCaseLidOpen = false
             self.state.isLeftInEar = false
             self.state.isRightInEar = false
             self.state.isConversationDuckingActive = false
             self.state.latestHeartRate = nil
+            SpatialAudioController.shared.refresh()
             self.connectionStatusDescription = self.state.placementSummary
             self.persistAndReloadWidgets()
         }
@@ -377,6 +389,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
         if state.isConnected {
             syncFromClassicPeer()
+            SpatialAudioController.shared.configure(macAddress: state.macAddress)
             // If Classic Bluetooth just connected with both buds in case, or both buds were just placed
             // into the case while connected, the lid is open unless BLE just reported LidClosed.
             if Date().timeIntervalSince(lastBLELidClosedTime) > 3.0
@@ -385,6 +398,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             }
         } else {
             state.isCaseLidOpen = false
+            SpatialAudioController.shared.refresh()
             triggerOneShotBLECasePeekIfNeeded()
         }
         connectionStatusDescription = state.placementSummary
@@ -704,6 +718,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     public func setAdaptiveNoiseStrength(_ strength: Int, immediate: Bool = false) {
         guard aacpSessionPhase.isActive else { return }
         let clamped = max(0, min(100, strength))
+        if state.listeningMode != .adaptive && state.canControlListeningMode {
+            setListeningMode(.adaptive)
+        }
         if clamped == state.adaptiveNoiseStrength && !immediate { return }
         lastUserModeChangeTime = Date()
         state.adaptiveNoiseStrength = clamped
@@ -735,12 +752,26 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     public func setConversationalAwareness(_ enabled: Bool) {
-        guard aacpSessionPhase.isActive else { return }
+        lastUserConversationalChangeTime = Date()
         state.conversationalAwarenessEnabled = enabled
-        sendAACPFrame(
-            AACPPacketBuilder.setConversationalAwareness(enabled: enabled),
-            summary: "Conversational Awareness → \(enabled ? "ON" : "OFF")"
-        )
+        if !enabled {
+            state.isConversationDuckingActive = false
+            if let restore = preDuckVolume {
+                Self.setSystemOutputVolume(restore)
+                preDuckVolume = nil
+            }
+        }
+        if aacpSessionPhase.isActive {
+            sendAACPFrame(
+                AACPPacketBuilder.setConversationalAwareness(enabled: enabled),
+                summary: "Conversational Awareness → \(enabled ? "ON" : "OFF")"
+            )
+        } else if state.isConnected {
+            pendingConversationalAwareness = enabled
+            if !aacpSessionPhase.isInFlight {
+                startAdvancedSession()
+            }
+        }
         persistAndReloadWidgets()
     }
 
@@ -791,6 +822,14 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     public func endAdvancedSession(reconnect: Bool, resetLink: Bool = true) {
         pendingAdaptiveSendWorkItem?.cancel()
         pendingAdaptiveSendWorkItem = nil
+        pendingConversationalAwareness = nil
+        if state.isConversationDuckingActive || preDuckVolume != nil {
+            state.isConversationDuckingActive = false
+            if let restore = preDuckVolume {
+                Self.setSystemOutputVolume(restore)
+                preDuckVolume = nil
+            }
+        }
         let needsHRMFlush = state.heartRateMonitoringEnabled
         if needsHRMFlush {
             stopHeartRateSession()
@@ -1008,7 +1047,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                     state.adaptiveNoiseStrength = Int(first)
                 }
             case .conversationDetectConfig:
-                state.conversationalAwarenessEnabled = (first == 0x01)
+                if Date().timeIntervalSince(lastUserConversationalChangeTime) >= 1.5 {
+                    state.conversationalAwarenessEnabled = (first == 0x01)
+                }
             case .adaptiveVolumeConfig:
                 state.personalizedVolumeEnabled = (first == 0x01)
             case .allowOffListeningMode:
@@ -1057,7 +1098,10 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             if preDuckVolume == nil {
                 preDuckVolume = Self.getSystemOutputVolume()
             }
-            Self.setSystemOutputVolume(0.20)
+            if let current = preDuckVolume, current > 0.04 {
+                let ducked = max(0.03, min(current * 0.35, 0.20))
+                Self.setSystemOutputVolume(ducked)
+            }
         } else if let restore = preDuckVolume {
             Self.setSystemOutputVolume(restore)
             preDuckVolume = nil

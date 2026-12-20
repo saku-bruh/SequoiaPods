@@ -338,6 +338,47 @@ struct AirPodsPro3ProtocolRunner {
             }
         }
 
+        // 17. Test Real AirPods Pro 3 Conversational Awareness (`0x4B`) Ducking Parser (bytes[9] status!)
+        let caSpeakStart = Data([0x04, 0x00, 0x04, 0x00, 0x4B, 0x00, 0x02, 0x00, 0x01, 0x01])
+        let caSpeakCont  = Data([0x04, 0x00, 0x04, 0x00, 0x4B, 0x00, 0x02, 0x00, 0x01, 0x02])
+        let caSpeakStop6 = Data([0x04, 0x00, 0x04, 0x00, 0x4B, 0x00, 0x02, 0x00, 0x01, 0x06])
+        let caSpeakStop8 = Data([0x04, 0x00, 0x04, 0x00, 0x4B, 0x00, 0x02, 0x00, 0x01, 0x08])
+        let caSpeakStop9 = Data([0x04, 0x00, 0x04, 0x00, 0x4B, 0x00, 0x02, 0x00, 0x01, 0x09])
+        let caNeutral7   = Data([0x04, 0x00, 0x04, 0x00, 0x4B, 0x00, 0x02, 0x00, 0x01, 0x07])
+        let caShort      = Data([0x04, 0x00, 0x04, 0x00, 0x4B, 0x00, 0x02, 0x00, 0x01])
+
+        check(AACPPacketParser.parse(caSpeakStart) == .conversationalDucking(isSpeaking: true, rawLevel: 0x01), "0x4B bytes[9]=0x01 must trigger speaking duck")
+        check(AACPPacketParser.parse(caSpeakCont) == .conversationalDucking(isSpeaking: true, rawLevel: 0x02), "0x4B bytes[9]=0x02 must keep speaking duck active")
+        check(AACPPacketParser.parse(caSpeakStop6) == .conversationalDucking(isSpeaking: false, rawLevel: 0x06), "0x4B bytes[9]=0x06 must restore volume")
+        check(AACPPacketParser.parse(caSpeakStop8) == .conversationalDucking(isSpeaking: false, rawLevel: 0x08), "0x4B bytes[9]=0x08 must restore volume")
+        check(AACPPacketParser.parse(caSpeakStop9) == .conversationalDucking(isSpeaking: false, rawLevel: 0x09), "0x4B bytes[9]=0x09 must restore volume")
+        check(AACPPacketParser.parse(caNeutral7) == nil, "0x4B bytes[9]=0x07 transitional status must be ignored")
+        check(AACPPacketParser.parse(caShort) == nil, "Truncated 9-byte 0x4B frame must be ignored")
+
+        // 18. Test Upgraded macOS Sequoia Host Capabilities (`0x4D` = `0x02FF`)
+        let caps = [UInt8](AACPPacketBuilder.hostCapabilitiesPacket)
+        check(caps.count == 14 && caps[4] == 0x4D && caps[6] == 0xFF && caps[7] == 0x02, "Host capabilities packet must advertise macOS Sequoia 0x02FF")
+
+        // 19. Test 8-Byte Native Spatial Audio CoreAudio HAL Payload (`SpatialCCPayload`) & Status Labels
+        check(MemoryLayout<SpatialCCPayload>.size == 8, "SpatialCCPayload MUST be exactly 8 bytes for BTAudioHALPlugin")
+        func payloadBytes(_ p: SpatialCCPayload) -> [UInt8] {
+            var copy = p
+            return withUnsafeBytes(of: &copy) { Array($0) }
+        }
+        let pOff   = payloadBytes(SpatialCCPayload(clientID: 0x12345678, mode: .off))
+        let pFixed = payloadBytes(SpatialCCPayload(clientID: 0x12345678, mode: .fixed))
+        let pHead  = payloadBytes(SpatialCCPayload(clientID: 0x12345678, mode: .headTracked))
+        check(pOff   == [0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00], "Off SpatialCCPayload bytes must match ControlCenter")
+        check(pFixed == [0x78, 0x56, 0x34, 0x12, 0x00, 0x01, 0x00, 0x00], "Fixed SpatialCCPayload bytes must match ControlCenter")
+        check(pHead  == [0x78, 0x56, 0x34, 0x12, 0x01, 0x01, 0x00, 0x00], "Head Tracked SpatialCCPayload bytes must match ControlCenter")
+
+        let atmosStatus = SpatialAudioStatus(isSupported: true, isAvailable: true, isMultichannel: true, isHeadTrackingAvailable: true, mode: .headTracked, channelCount: 6, formatLabel: "Dolby Atmos")
+        check(atmosStatus.sectionTitle == "Spatial Audio" && atmosStatus.statusSubtitle == "Dolby Atmos", "Dolby Atmos labels must match")
+        let stereoStatus = SpatialAudioStatus(isSupported: true, isAvailable: true, isMultichannel: false, isHeadTrackingAvailable: true, mode: .fixed, channelCount: 2, formatLabel: "Stereo")
+        check(stereoStatus.sectionTitle == "Spatialize Stereo" && stereoStatus.statusSubtitle == "Stereo", "Spatialize Stereo labels must match")
+        let idleStatus = SpatialAudioStatus(isSupported: true, isAvailable: false)
+        check(idleStatus.sectionTitle == "Spatial Audio" && idleStatus.statusSubtitle == "Not Playing", "Idle Spatial Audio status must say Not Playing")
+
         print("ALL \(passed) SEQUOIAPODS TELEMETRY, IN-EAR, OPTIMIZED CHARGING & ACCENT COLOR CHECKS PASSED.")
     }
 }

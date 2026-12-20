@@ -3,6 +3,7 @@ import SwiftUI
 
 public struct MenuBarPopoverView: View {
     @ObservedObject var manager: AirPodsPro3BluetoothManager
+    @ObservedObject private var spatialController = SpatialAudioController.shared
     @ObservedObject private var systemManager = SystemPermissionsAndLoginManager.shared
     @Environment(\.openWindow) private var openWindow
 
@@ -11,7 +12,7 @@ public struct MenuBarPopoverView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
+        VStack(alignment: .leading, spacing: 11) {
             // Header
             HStack(spacing: 10) {
                 AirPodsPro3CombinedSymbolView(primaryColor: .primary)
@@ -25,6 +26,7 @@ public struct MenuBarPopoverView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .transaction { $0.animation = nil }
                 }
 
                 Spacer()
@@ -72,13 +74,24 @@ public struct MenuBarPopoverView: View {
                 allowOffMode: manager.state.allowOffListeningMode,
                 isEnabled: manager.state.canControlListeningMode,
                 onSelectMode: { mode in
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
-                        manager.setListeningMode(mode)
-                    }
+                    manager.setListeningMode(mode)
                 }
             )
 
-            // Convenient 1-click Adaptive Audio / Advanced DSP (AACP) toggle + native slider right in the popover
+            // Native macOS Spatial Audio (Dolby Atmos / Multichannel & Spatialize Stereo: Off / Fixed / Head Tracked)
+            // Controlled directly via CoreAudio HAL (BTAudioHALPlugin) — zero AACP takeover, works alongside Handoff!
+            SequoiaSpatialAudioCard(
+                status: spatialController.status,
+                isConnected: manager.state.isConnected,
+                onSelectMode: { mode in
+                    spatialController.setMode(mode)
+                }
+            )
+
+            SequoiaVolumeSlider()
+
+            // Adaptive Audio & Conversational Awareness (AACP H2 DSP Controls)
+            // Height is strictly invariant across listening modes so switching Off/Transparency/Adaptive/ANC never shifts layout.
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 7) {
                     popoverAACPIndicator
@@ -87,12 +100,10 @@ public struct MenuBarPopoverView: View {
                             .font(.system(size: 12, weight: manager.aacpSessionPhase.isActive ? .semibold : .regular))
                             .foregroundStyle(popoverAACPTitleColor)
                             .lineLimit(1)
-                        if let subtitle = popoverAACPSubtitle {
-                            Text(subtitle)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
+                        Text(popoverAACPSubtitle)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
 
                     Spacer(minLength: 4)
@@ -125,21 +136,50 @@ public struct MenuBarPopoverView: View {
                     .disabled(manager.aacpSessionPhase == .restoring || (!manager.advancedSessionActive && !manager.state.isConnected))
                 }
 
-                if manager.aacpSessionPhase.isActive && manager.state.canControlListeningMode {
-                    if manager.state.listeningMode == .adaptive {
-                        Divider()
-                        SequoiaAdaptiveSlider(
-                            ancStrength: manager.state.adaptiveNoiseStrength,
-                            showHeader: false,
-                            onChange: { strength, immediate in
-                                manager.setAdaptiveNoiseStrength(strength, immediate: immediate)
-                            }
-                        )
-                    } else {
-                        Text("Switch to Adaptive above to adjust external noise.")
-                            .font(.system(size: 10.5))
+                Divider()
+
+                // Conversational Awareness toggle — always visible in popover; auto-starts zero-drop AACP if toggled while off.
+                HStack(spacing: 6) {
+                    Text("Conversational Awareness")
+                        .font(.system(size: 12))
+                        .lineLimit(1)
+                    if manager.aacpSessionPhase.isActive && manager.state.isConversationDuckingActive {
+                        Text("Ducking")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color(nsColor: .systemGreen))
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color(nsColor: .systemGreen).opacity(0.16)))
+                    } else if !manager.aacpSessionPhase.isActive {
+                        Text("AACP")
+                            .font(.system(size: 9, weight: .medium))
                             .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.primary.opacity(0.08)))
                     }
+                    Spacer(minLength: 4)
+                    Toggle("", isOn: Binding(
+                        get: { manager.state.conversationalAwarenessEnabled },
+                        set: { manager.setConversationalAwareness($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring)
+                }
+
+                if manager.aacpSessionPhase.isActive {
+                    Divider()
+                    SequoiaAdaptiveSlider(
+                        ancStrength: manager.state.adaptiveNoiseStrength,
+                        showHeader: false,
+                        onChange: { strength, immediate in
+                            manager.setAdaptiveNoiseStrength(strength, immediate: immediate)
+                        }
+                    )
+                    .disabled(!manager.state.canControlListeningMode)
+                    .opacity(manager.state.canControlListeningMode ? (manager.state.listeningMode == .adaptive ? 1.0 : 0.65) : 0.40)
                 }
             }
             .padding(.horizontal, 10)
@@ -149,9 +189,6 @@ public struct MenuBarPopoverView: View {
                     .fill(Color.primary.opacity(0.05))
             )
             .animation(.snappy(duration: 0.22), value: manager.aacpSessionPhase)
-            .animation(.snappy(duration: 0.22), value: manager.state.listeningMode)
-
-            SequoiaVolumeSlider()
 
             cleanToggleRow(
                 title: "Noise Cancellation with One AirPod",
@@ -200,6 +237,7 @@ public struct MenuBarPopoverView: View {
         .frame(width: 356)
         .onAppear {
             manager.pollLiveHardwareState()
+            spatialController.configure(macAddress: manager.state.macAddress)
             systemManager.refreshStatus()
         }
     }
@@ -246,13 +284,13 @@ public struct MenuBarPopoverView: View {
     private var popoverAACPTitle: String {
         switch manager.aacpSessionPhase {
         case .inactive:
-            return "Adaptive Audio (AACP)"
+            return "Adaptive & DSP (AACP)"
         case .takingOver(let detail):
             return detail
         case .verifying:
             return "Verifying H2 DSP…"
         case .active:
-            return "Adaptive Audio (AACP)"
+            return "Adaptive & DSP (AACP)"
         case .restoring:
             return "Restoring macOS Handoff…"
         case .rejected, .failed:
@@ -260,19 +298,18 @@ public struct MenuBarPopoverView: View {
         }
     }
 
-    private var popoverAACPSubtitle: String? {
+    private var popoverAACPSubtitle: String {
         switch manager.aacpSessionPhase {
         case .inactive:
-            if manager.state.listeningMode == .adaptive && manager.state.canControlListeningMode {
-                return "Turn on to customize Adaptive noise level"
-            }
-            return nil
+            return "Adaptive noise level & Conversational Awareness"
+        case .takingOver, .verifying:
+            return "Zero-drop L2CAP claim in progress…"
         case .active:
             return "Handoff paused · toggle off to restore"
+        case .restoring:
+            return "Reconnecting macOS Bluetooth…"
         case .rejected(let detail), .failed(let detail):
             return detail
-        default:
-            return nil
         }
     }
 
@@ -379,9 +416,10 @@ public struct SequoiaListeningModeButtons: View {
                     .foregroundStyle(isSelected ? Color.white : Color.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
+                    .frame(height: 13)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 9)
+            .frame(height: 54)
             .padding(.horizontal, 2)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -418,17 +456,127 @@ public struct SequoiaListeningModeButtons: View {
     }
 }
 
-// MARK: - Sequoia-style Volume Slider (Control Center "Sound", not Liquid Glass)
+// MARK: - Native macOS Spatial Audio Card (Dolby Atmos / Multichannel & Spatialize Stereo: Off / Fixed / Head Tracked)
+
+public struct SequoiaSpatialAudioCard: View {
+    public let status: SpatialAudioStatus
+    public let isConnected: Bool
+    public let onSelectMode: (SpatialAudioMode) -> Void
+
+    public init(
+        status: SpatialAudioStatus,
+        isConnected: Bool,
+        onSelectMode: @escaping (SpatialAudioMode) -> Void
+    ) {
+        self.status = status
+        self.isConnected = isConnected
+        self.onSelectMode = onSelectMode
+    }
+
+    private var isInteractive: Bool {
+        isConnected && status.isAvailable
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Text(status.sectionTitle)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                Spacer()
+                Text(isConnected ? status.statusSubtitle : "Disconnected")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .transaction { $0.animation = nil }
+
+            HStack(spacing: 6) {
+                ForEach(SpatialAudioMode.allCases) { mode in
+                    spatialButton(mode)
+                }
+            }
+            .disabled(!isInteractive)
+            .opacity(isInteractive ? 1.0 : 0.45)
+            .animation(.snappy(duration: 0.20), value: isInteractive)
+            .animation(.spring(response: 0.30, dampingFraction: 0.82), value: status.mode)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+        )
+    }
+
+    @ViewBuilder
+    private func spatialButton(_ mode: SpatialAudioMode) -> some View {
+        let isSelected = isInteractive && (status.mode == mode)
+        let isHeadTrackDisabled = (mode == .headTracked && !status.isHeadTrackingAvailable)
+        Button {
+            guard isInteractive && !isHeadTrackDisabled else { return }
+            onSelectMode(mode)
+        } label: {
+            VStack(spacing: 3.5) {
+                spatialGlyph(for: mode)
+                    .frame(height: 16)
+                    .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.80))
+                Text(mode.rawValue)
+                    .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Color.white : Color.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(height: 12)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 42)
+            .padding(.horizontal, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.07))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(Color.primary.opacity(isSelected ? 0.0 : 0.10), lineWidth: 0.7)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isHeadTrackDisabled)
+        .opacity(isHeadTrackDisabled ? 0.5 : 1.0)
+        .help(
+            isHeadTrackDisabled && status.isHeadTrackingDisabledByAccessibility
+                ? "Head Tracking is turned off in System Settings → Accessibility → Audio (Follow Mac)"
+                : "\(status.sectionTitle): \(mode.rawValue)"
+        )
+        .accessibilityLabel("\(status.sectionTitle) \(mode.rawValue)")
+    }
+
+    @ViewBuilder
+    private func spatialGlyph(for mode: SpatialAudioMode) -> some View {
+        switch mode {
+        case .off:
+            Image(systemName: "person.fill")
+                .font(.system(size: 13.5, weight: .medium))
+        case .fixed:
+            PrivateSystemSymbolView(name: "person.spatialaudio.stereo.fill", size: 14.5)
+        case .headTracked:
+            PrivateSystemSymbolView(name: "person.spatialaudio.fill", size: 14.5)
+        }
+    }
+}
+
+// MARK: - Sequoia-style Volume Slider (Control Center "Sound", Real-Time CoreAudio Listener + Snappy Spring)
 
 public struct SequoiaVolumeSlider: View {
-    @State private var volume: Double = Double(AirPodsPro3BluetoothManager.getSystemOutputVolume() ?? 0.5)
+    @ObservedObject private var volumeObserver = SystemVolumeObserver.shared
+    @State private var displayedVolume: Double = SystemVolumeObserver.shared.effectiveVolume
     @State private var dragging = false
-    private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     public init() {}
 
     private var speakerSymbol: String {
-        switch volume {
+        switch displayedVolume {
         case ..<0.001: return "speaker.slash.fill"
         case ..<0.34: return "speaker.wave.1.fill"
         case ..<0.67: return "speaker.wave.2.fill"
@@ -447,19 +595,21 @@ public struct SequoiaVolumeSlider: View {
                     Capsule().fill(Color.primary.opacity(0.12))
                     Capsule()
                         .fill(Color.white)
-                        .frame(width: max(h, w * volume))
+                        .frame(width: max(h, w * displayedVolume))
                     Image(systemName: speakerSymbol)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Color.black.opacity(0.55))
                         .frame(width: h, height: h, alignment: .center)
+                        .animation(nil, value: speakerSymbol)
                 }
                 .contentShape(Capsule())
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { g in
                             dragging = true
-                            volume = min(1, max(0, Double(g.location.x / max(w, 1))))
-                            AirPodsPro3BluetoothManager.setSystemOutputVolume(Float32(volume))
+                            let next = min(1, max(0, Double(g.location.x / max(w, 1))))
+                            displayedVolume = next
+                            volumeObserver.setVolume(next)
                         }
                         .onEnded { _ in dragging = false }
                 )
@@ -472,10 +622,16 @@ public struct SequoiaVolumeSlider: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color.primary.opacity(0.05))
         )
-        // Follow volume changes made elsewhere (keyboard keys, Control Center).
-        .onReceive(timer) { _ in
-            guard !dragging, let v = AirPodsPro3BluetoothManager.getSystemOutputVolume() else { return }
-            if abs(Double(v) - volume) > 0.005 { volume = Double(v) }
+        .onAppear {
+            volumeObserver.refresh()
+            displayedVolume = volumeObserver.effectiveVolume
+        }
+        // Real-time CoreAudio listener: animate hardware volume keys & Control Center changes smoothly & snappily.
+        .onChange(of: volumeObserver.effectiveVolume) { _, newValue in
+            guard !dragging else { return }
+            withAnimation(.interpolatingSpring(stiffness: 420, damping: 34)) {
+                displayedVolume = newValue
+            }
         }
     }
 }

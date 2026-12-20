@@ -128,10 +128,19 @@ public struct AACPPacketParser: Sendable {
             return parseMagicCloudKeys(bytes)
 
         case .conversationalDucking:
-            guard bytes.count >= 9 else { return nil }
-            let status = bytes[8]
-            let isSpeaking = (status >= 0x01 && status <= 0x03)
-            return .conversationalDucking(isSpeaking: isSpeaking, rawLevel: status)
+            // Format: 04 00 04 00 4B 00 02 00 01 <status>
+            // bytes[8] is always 0x01 (type/channel); bytes[9] is the live speaking state:
+            //   0x01 / 0x02 = user speaking -> duck system media volume
+            //   0x06 / 0x08 / 0x09 = speech ended -> restore system media volume
+            //   other values (e.g. 0x07) = transitional codes; ignore to prevent volume flapping
+            guard bytes.count >= 10 else { return nil }
+            let status = bytes[9]
+            if status == 0x01 || status == 0x02 {
+                return .conversationalDucking(isSpeaking: true, rawLevel: status)
+            } else if status == 0x06 || status == 0x08 || status == 0x09 {
+                return .conversationalDucking(isSpeaking: false, rawLevel: status)
+            }
+            return nil
 
         case .sleepDetectionEvent:
             let asleep = bytes.count >= 7 ? (bytes[6] == 0x01) : true
