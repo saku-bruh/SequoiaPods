@@ -59,10 +59,15 @@ struct SequoiaPodsApp: App {
         .windowResizability(.contentSize)
     }
 
-    /// Hide the menu bar percentage immediately once disconnected OR as soon as both buds
-    /// are back inside the charging case, instead of waiting for macOS to tear down Bluetooth.
+    /// Show the menu bar percentage whenever connected — including while the case is open
+    /// with both buds inside — and hide immediately once disconnected or the lid is closed
+    /// with both buds inside.
     private var shouldShowMenuBarPercentage: Bool {
-        btManager.state.isConnected && !btManager.state.areBothBudsInCase
+        guard btManager.state.isConnected else { return false }
+        if btManager.state.areBothBudsInCase && !btManager.state.isCaseLidOpen {
+            return false
+        }
+        return true
     }
 
     private var activeEarbudBattery: Int? {

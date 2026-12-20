@@ -245,6 +245,10 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             self.registerDisconnectNotification(for: device)
             if !addr.isEmpty { self.state.macAddress = addr }
             if !name.isEmpty { self.state.deviceName = name }
+            if self.state.areBothBudsInCase {
+                // Connecting over Classic Bluetooth with both buds docked means the case lid was just opened.
+                self.state.isCaseLidOpen = true
+            }
             self.didRefreshHardwareMetadata = false
             self.refreshHardwareMetadataIfNeeded()
             _ = AirPodsHardwareSwitchController.setAsDefaultCoreAudioOutputDevice(
@@ -279,6 +283,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             guard let self else { return }
             self.hasReceivedLiveL2CAPBattery = false
             self.state.isConnected = false
+            self.state.isCaseLidOpen = false
             self.state.isLeftInEar = false
             self.state.isRightInEar = false
             self.state.isConversationDuckingActive = false
@@ -292,6 +297,8 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
     public func pollLiveHardwareState() {
         let before = state
+        let wasConnected = state.isConnected
+        let wasBothInCase = state.areBothBudsInCase
         let iokitConnected = SharedBatteryStore.applyLiveIOKitPowerSources(
             to: &state,
             includeAccessories: !hasReceivedLiveL2CAPBattery
@@ -341,7 +348,13 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
         if state.isConnected {
             syncFromClassicPeer()
+            // If Classic Bluetooth just connected with both buds in case, or both buds were just placed
+            // into the case while connected, the lid is open until BLE or disconnect reports it closed.
+            if (!wasConnected && state.areBothBudsInCase) || (!wasBothInCase && state.areBothBudsInCase) {
+                state.isCaseLidOpen = true
+            }
         } else {
+            state.isCaseLidOpen = false
             triggerOneShotBLECasePeekIfNeeded()
         }
         connectionStatusDescription = state.placementSummary

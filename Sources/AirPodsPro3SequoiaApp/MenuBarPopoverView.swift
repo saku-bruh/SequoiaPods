@@ -315,8 +315,7 @@ public struct SequoiaVolumeSlider: View {
                     Image(systemName: speakerSymbol)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Color.black.opacity(0.55))
-                        .frame(width: 14)
-                        .padding(.leading, 7)
+                        .frame(width: h, height: h, alignment: .center)
                 }
                 .contentShape(Capsule())
                 .gesture(
