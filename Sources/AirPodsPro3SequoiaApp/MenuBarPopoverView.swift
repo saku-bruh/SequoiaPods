@@ -141,24 +141,17 @@ public struct MenuBarPopoverView: View {
                     .disabled(manager.aacpSessionPhase == .restoring || (!manager.advancedSessionActive && !manager.state.isConnected))
                 }
 
-                // Smoothly collapsible Adaptive slider drawer (stays mounted so GeometryReader never jumps on reveal).
-                VStack(alignment: .leading, spacing: 8) {
-                    Divider()
-                        .padding(.top, 8)
-                    SequoiaAdaptiveSlider(
+                // Adaptive slider section — resizes cleanly in lockstep with MenuBarExtra's NSWindow
+                // (never fights NSWindow with a mismatched SwiftUI height animation) and fades opacity cleanly in.
+                if showAdaptiveSlider {
+                    AdaptiveSliderRevealRow(
                         ancStrength: manager.state.adaptiveNoiseStrength,
-                        showHeader: false,
-                        isGreyedOut: false,
                         onChange: { strength, immediate in
                             manager.setAdaptiveNoiseStrength(strength, immediate: immediate)
                         }
                     )
+                    .transition(.identity)
                 }
-                .frame(height: showAdaptiveSlider ? 58 : 0, alignment: .top)
-                .opacity(showAdaptiveSlider ? 1 : 0)
-                .clipped()
-                .allowsHitTesting(showAdaptiveSlider)
-                .animation(.snappy(duration: 0.20, extraBounce: 0), value: showAdaptiveSlider)
 
                 Divider()
                     .padding(.vertical, 8)
@@ -435,10 +428,10 @@ public struct SequoiaListeningModeButtons: View {
             }
         }
         .disabled(!isEnabled)
-        .opacity(isEnabled ? 1.0 : 0.45)
-        .animation(.snappy(duration: 0.22), value: allowOffMode)
-        .animation(.snappy(duration: 0.22), value: isEnabled)
-        .animation(.spring(response: 0.34, dampingFraction: 0.80), value: listeningMode)
+        // Scoped opacity-only animation: NEVER animates frame/Y-position when MenuBarExtra resizes.
+        .animation(.easeOut(duration: 0.16)) { view in
+            view.opacity(isEnabled ? 1.0 : 0.45)
+        }
     }
 
     @ViewBuilder
@@ -453,23 +446,31 @@ public struct SequoiaListeningModeButtons: View {
                     .frame(height: 20)
                     .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.80))
                 Text(title(for: mode))
-                    .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
+                    .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(isSelected ? Color.white : Color.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                     .frame(height: 13)
             }
+            .transaction { $0.animation = nil }
             .frame(maxWidth: .infinity)
             .frame(height: 54)
             .padding(.horizontal, 2)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.07))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .stroke(Color.primary.opacity(isSelected ? 0.0 : 0.10), lineWidth: 0.7)
-                    )
-            )
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.primary.opacity(0.07))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(Color.primary.opacity(0.10), lineWidth: 0.7)
+                        )
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.accentColor)
+                        .animation(.easeOut(duration: 0.16)) { view in
+                            view.opacity(isSelected ? 1.0 : 0.0)
+                        }
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -538,9 +539,9 @@ public struct SequoiaSpatialAudioCard: View {
                 }
             }
             .disabled(!isInteractive)
-            .opacity(isInteractive ? 1.0 : 0.45)
-            .animation(.snappy(duration: 0.20), value: isInteractive)
-            .animation(.spring(response: 0.30, dampingFraction: 0.82), value: status.mode)
+            .animation(.easeOut(duration: 0.16)) { view in
+                view.opacity(isInteractive ? 1.0 : 0.45)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -563,23 +564,31 @@ public struct SequoiaSpatialAudioCard: View {
                     .frame(height: 16)
                     .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.80))
                 Text(mode.rawValue)
-                    .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
+                    .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(isSelected ? Color.white : Color.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                     .frame(height: 12)
             }
+            .transaction { $0.animation = nil }
             .frame(maxWidth: .infinity)
             .frame(height: 42)
             .padding(.horizontal, 2)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.07))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(Color.primary.opacity(isSelected ? 0.0 : 0.10), lineWidth: 0.7)
-                    )
-            )
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.primary.opacity(0.07))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(Color.primary.opacity(0.10), lineWidth: 0.7)
+                        )
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.accentColor)
+                        .animation(.easeOut(duration: 0.16)) { view in
+                            view.opacity(isSelected ? 1.0 : 0.0)
+                        }
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -673,6 +682,32 @@ public struct SequoiaVolumeSlider: View {
             withAnimation(.interpolatingSpring(stiffness: 420, damping: 34)) {
                 displayedVolume = newValue
             }
+        }
+    }
+}
+
+private struct AdaptiveSliderRevealRow: View {
+    let ancStrength: Int
+    let onChange: (Int, Bool) -> Void
+    @State private var appeared = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider()
+                .padding(.top, 8)
+            SequoiaAdaptiveSlider(
+                ancStrength: ancStrength,
+                showHeader: false,
+                isGreyedOut: false,
+                onChange: onChange
+            )
+        }
+        .frame(height: 58, alignment: .top)
+        .animation(.easeOut(duration: 0.14)) { view in
+            view.opacity(appeared ? 1.0 : 0.0)
+        }
+        .onAppear {
+            appeared = true
         }
     }
 }
