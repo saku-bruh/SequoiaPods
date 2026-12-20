@@ -52,6 +52,8 @@
     <true/>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>SequoiaPods communicates with your AirPods Pro 3 to provide Noise Control, Adaptive Audio, ear detection, and 1% case and earbud battery telemetry.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Optional: SequoiaPods only uses microphone access when Instant Mic is enabled to keep the AirPods 48 kHz High Stereo transport warm for under-100 ms mic startup. No audio is ever recorded or stored.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

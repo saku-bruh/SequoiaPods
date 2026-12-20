@@ -488,19 +488,17 @@ public final class AirPodsHardwareSwitchController {
         isPerformingTakeover = false
         setPhase(.verifying)
 
-        let cycleMask: UInt8 = sessionAllowOffMode ? 0x0F : 0x0E
-
         var bootstrapPackets: [Data] = []
         if !alreadyHandshaked {
             bootstrapPackets.append(AACPPacketBuilder.handshakePacket)
         }
+        // Never overwrite the user's stem Press-and-Hold cycle mask (0x1A) or Allow-Off (0x34)
+        // during AACP connect; AirPods report their existing settings right after Handshake.
         bootstrapPackets.append(contentsOf: [
             AACPPacketBuilder.hostCapabilitiesPacket,      // 0x4D 0x00 0xFF 0x02 (macOS Sequoia FeatureFlags)
             AACPPacketBuilder.requestNotificationsPacket,  // 0x0F 0x00 FF FF FF FF
             AACPPacketBuilder.setOwnershipState(owned: true), // 0x09 0x00 0x06 0x01 (Audio ownership, matching bluetoothd)
-            AACPPacketBuilder.regionalHearingUnlockPacket, // 0x29 0x00 00 FF FF FF FF FF FF FF
-            AACPPacketBuilder.setAllowOffListeningMode(enabled: sessionAllowOffMode),
-            AACPPacketBuilder.controlCommand(.listeningModeCycleMask, d0: cycleMask)
+            AACPPacketBuilder.regionalHearingUnlockPacket  // 0x29 0x00 00 FF FF FF FF FF FF FF
         ])
         if sessionKeepHeartRateOff {
             bootstrapPackets.append(RTBuddyHeartRateMachine.hrOffPayload)
@@ -856,10 +854,8 @@ public final class AirPodsHardwareSwitchController {
             invokeUInt8Setter("setOneBudANCMode:", value: 1, macAddress: macAddress)
         }
 
-        let desiredMask: UInt32 = (allowOffListeningMode || mode == .off) ? 15 : 14
-        invokeUInt32Setter("setListeningModeConfigs:", value: desiredMask, macAddress: macAddress)
-
-        // Enqueue 0x0D packet in our paced L2CAP queue AND notify CBClassicPeer
+        // Enqueue 0x0D packet in our paced L2CAP queue AND notify CBClassicPeer.
+        // Never touch `setListeningModeConfigs:` here — that mutates the user's stem Press-and-Hold cycle!
         _ = writeRawAACP(AACPPacketBuilder.setListeningMode(mode), macAddress: macAddress)
         invokeUInt8Setter("setListeningMode:", value: mode.rawValue, macAddress: macAddress)
     }

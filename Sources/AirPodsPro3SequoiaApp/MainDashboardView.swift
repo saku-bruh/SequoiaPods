@@ -6,6 +6,7 @@ import WidgetKit
 public struct MainDashboardView: View {
     @ObservedObject var manager: AirPodsPro3BluetoothManager
     @ObservedObject private var spatialController = SpatialAudioController.shared
+    @ObservedObject private var stereoHFP = StereoHFPController.shared
     @ObservedObject private var systemManager = SystemPermissionsAndLoginManager.shared
     @ObservedObject private var accentObserver = SequoiaAccentColorObserver.shared
     @AppStorage("sequoiapods_show_dock_icon") private var showDockIcon: Bool = false
@@ -107,6 +108,155 @@ public struct MainDashboardView: View {
                                 set: { manager.setAllowOffListeningMode($0) }
                             )
                         )
+
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Press & Hold Stem Cycle")
+                                    .font(.system(size: 12, weight: .medium))
+                                Spacer()
+                                Text("Min. 2 modes")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 6) {
+                                let cycleModes: [ListeningMode] = manager.state.allowOffListeningMode
+                                    ? [.off, .transparency, .adaptive, .anc]
+                                    : [.transparency, .adaptive, .anc]
+                                ForEach(cycleModes) { mode in
+                                    let isIncluded = (manager.state.listeningModeConfigsMask & mode.cycleMaskBit) != 0
+                                    Button {
+                                        if let updated = ListeningMode.toggledCycleMask(manager.state.listeningModeConfigsMask, mode: mode) {
+                                            manager.setListeningModeCycleMask(updated)
+                                        }
+                                    } label: {
+                                        Text(mode.shortTitle)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(isIncluded ? Color.white : Color.secondary)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                    .fill(isIncluded ? Color.accentColor : Color.primary.opacity(0.07))
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // High Stereo Mic (48 kHz Stereo HFP — adapted from Airband, MIT)
+                compactSection("High Stereo Mic (Airband)") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("48 kHz High Stereo Mic")
+                                    .font(.system(size: 12, weight: .medium))
+                                Text(stereoHFP.state.detailText)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { stereoHFP.isEnabled },
+                                set: { stereoHFP.isEnabled = $0 }
+                            ))
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .labelsHidden()
+                            .disabled((!manager.state.isConnected || !stereoHFP.isSupported) && !stereoHFP.isEnabled)
+                        }
+
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Power Mode")
+                                    .font(.system(size: 12))
+                                Spacer()
+                                Picker("", selection: Binding(
+                                    get: { stereoHFP.preset },
+                                    set: { stereoHFP.preset = $0 }
+                                )) {
+                                    ForEach(StereoHFPPreset.allCases) { preset in
+                                        Text(preset.title).tag(preset)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 245)
+                            }
+                            Text(stereoHFP.preset.summary)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Divider()
+
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Instant Mic (<100 ms)")
+                                    .font(.system(size: 12))
+                                Text("Keeps mic transport warm with zero recording and no orange dot. Requires Microphone access.")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            if stereoHFP.prewarmMic && stereoHFP.micAuthStatus == .denied {
+                                Button("Settings…") {
+                                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                }
+                                .controlSize(.small)
+                            }
+                            Toggle("", isOn: Binding(
+                                get: { stereoHFP.prewarmMic },
+                                set: { stereoHFP.prewarmMic = $0 }
+                            ))
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .labelsHidden()
+                        }
+
+                        Divider()
+
+                        settingToggleRow(
+                            "Auto-Enable on Connect",
+                            isOn: Binding(
+                                get: { stereoHFP.autoEnableOnConnect },
+                                set: { stereoHFP.autoEnableOnConnect = $0 }
+                            )
+                        )
+
+                        Divider()
+
+                        settingToggleRow(
+                            "Pause on Mac Sleep",
+                            isOn: Binding(
+                                get: { stereoHFP.pauseOnSleep },
+                                set: { stereoHFP.pauseOnSleep = $0 }
+                            )
+                        )
+
+                        Divider()
+
+                        settingToggleRow(
+                            "Keep Active While Audio Plays",
+                            isOn: Binding(
+                                get: { stereoHFP.deferReleaseWhilePlaying },
+                                set: { stereoHFP.deferReleaseWhilePlaying = $0 }
+                            )
+                        )
+
+                        Text("Engine adapted from Airband (MIT) · Spatial Audio pauses and single stem press mutes calls while High Stereo is active.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
                     }
                 }
 
@@ -403,6 +553,8 @@ public struct MainDashboardView: View {
         .onAppear {
             manager.pollLiveHardwareState()
             spatialController.configure(macAddress: manager.state.macAddress)
+            stereoHFP.configure(macAddress: manager.state.macAddress)
+            stereoHFP.refreshDevices()
             systemManager.refreshStatus()
         }
     }

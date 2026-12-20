@@ -391,6 +391,54 @@ struct AirPodsPro3ProtocolRunner {
         check(avOn  == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x26, 0x01, 0x00, 0x00, 0x00], "Adaptive Volume ON must encode 0x26 = 0x01")
         check(avOff == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x26, 0x02, 0x00, 0x00, 0x00], "Adaptive Volume OFF must encode 0x26 = 0x02")
 
+        // 21. Test Stem Press-and-Hold Cycle Mask (`0x1A`) Preservation & Minimum-2-Mode Enforcement
+        check(ListeningMode.off.cycleMaskBit == 0x01, "Off cycle bit is 0x01")
+        check(ListeningMode.anc.cycleMaskBit == 0x02, "ANC cycle bit is 0x02")
+        check(ListeningMode.transparency.cycleMaskBit == 0x04, "Transparency cycle bit is 0x04")
+        check(ListeningMode.adaptive.cycleMaskBit == 0x08, "Adaptive cycle bit is 0x08")
+        // Starting from Transparency + ANC (0x06):
+        check(ListeningMode.toggledCycleMask(0x06, mode: .anc) == nil, "Must refuse removing a mode when only 2 modes are in the stem cycle")
+        check(ListeningMode.toggledCycleMask(0x06, mode: .adaptive) == 0x0E, "Adding Adaptive to 0x06 must yield 0x0E without enabling Off")
+        check(ListeningMode.toggledCycleMask(0x0F, mode: .off) == 0x0E, "Removing Off from 0x0F must yield 0x0E")
+        check(ListeningMode.toggledCycleMask(0x0E, mode: .adaptive) == 0x06, "Removing Adaptive from 0x0E must yield 0x06 (Transparency + ANC)")
+        check(ListeningMode.cycleMaskClearingOff(0x06) == 0x06, "Clearing Off from 0x06 must preserve 0x06 (never add Adaptive!)")
+        check(ListeningMode.cycleMaskClearingOff(0x07) == 0x06, "Clearing Off from 0x07 (Off+ANC+Transp) must yield 0x06")
+        check(ListeningMode.cycleMaskClearingOff(0x03) == 0x06, "Clearing Off when only Off+ANC were set must safely keep >=2 modes (0x06)")
+
+        // 22. Test Airband Stereo HFP (48 kHz High Stereo Mic) Snapshot & BT HID Detection
+        let highStereoSnap = StereoHFPHeadsetSnapshot(
+            outputDeviceID: 117, inputDeviceID: 123, name: "AirPods Pro 3",
+            outputUID: "F8-1E-49-B0-31-96:output", stereoHFPSupported: true, stereoHFPAllowed: true,
+            formatSettable: true, currentProfileRaw: StereoHFPAudioProfile.sco.rawValue,
+            nominalSampleRate: 48_000, isOutputRunning: false, isInputRunning: false
+        )
+        check(highStereoSnap.canUseStereoHFP == true && highStereoSnap.isHighStereo == true && highStereoSnap.isLowStereo == false, "48 kHz SCO must classify as High Stereo")
+        check(highStereoSnap.formattedSampleRate == "48 kHz", "48000 Hz must format as '48 kHz'")
+
+        let lowStereoSnap = StereoHFPHeadsetSnapshot(
+            outputDeviceID: 117, inputDeviceID: 123, name: "AirPods Pro 3",
+            outputUID: "F8-1E-49-B0-31-96:output", stereoHFPSupported: true, stereoHFPAllowed: true,
+            formatSettable: true, currentProfileRaw: StereoHFPAudioProfile.sco.rawValue,
+            nominalSampleRate: 24_000, isOutputRunning: true, isInputRunning: false
+        )
+        check(lowStereoSnap.isLowStereo == true && lowStereoSnap.isHighStereo == false && lowStereoSnap.isDegradedMono == false, "24 kHz SCO must classify as Low Stereo")
+
+        let hidBlockedSnap = StereoHFPHeadsetSnapshot(
+            outputDeviceID: 117, inputDeviceID: 123, name: "AirPods Pro 3",
+            outputUID: "F8-1E-49-B0-31-96:output", stereoHFPSupported: true, stereoHFPAllowed: false,
+            formatSettable: true, currentProfileRaw: StereoHFPAudioProfile.a2dp.rawValue,
+            nominalSampleRate: 48_000, isOutputRunning: false, isInputRunning: false
+        )
+        check(hidBlockedSnap.isBlockedByHID == true && hidBlockedSnap.canUseStereoHFP == false, "shal=0 must mark headset HID-blocked")
+
+        let hidRecords = [
+            StereoHFPHIDDeviceRecord(product: "Magic Keyboard", transport: "Bluetooth", primaryUsagePage: 0x01, primaryUsage: 0x06),
+            StereoHFPHIDDeviceRecord(product: "Magic Keyboard", transport: "Bluetooth", primaryUsagePage: 0x01, primaryUsage: 0x06),
+            StereoHFPHIDDeviceRecord(product: "USB Mouse", transport: "USB", primaryUsagePage: 0x01, primaryUsage: 0x02),
+            StereoHFPHIDDeviceRecord(product: "Magic Trackpad", transport: "Bluetooth Low Energy", primaryUsagePage: 0x0D, primaryUsage: 0x05)
+        ]
+        check(StereoHFPBluetoothHID.connectedDeviceNames(from: hidRecords) == ["Magic Keyboard", "Magic Trackpad"], "Must deduplicate Bluetooth HID keyboards/trackpads and ignore USB devices")
+
         print("ALL \(passed) SEQUOIAPODS TELEMETRY, IN-EAR, OPTIMIZED CHARGING & ACCENT COLOR CHECKS PASSED.")
     }
 }

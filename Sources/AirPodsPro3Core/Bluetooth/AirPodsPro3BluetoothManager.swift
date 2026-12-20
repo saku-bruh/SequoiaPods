@@ -63,6 +63,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     private var preDuckVolume: Float32?
     private var pollTimer: Timer?
     private var lastUserModeChangeTime: Date = .distantPast
+    private var lastUserCycleMaskChangeTime: Date = .distantPast
     private var lastUserConversationalChangeTime: Date = .distantPast
     private var lastUserPersonalizedVolumeChangeTime: Date = .distantPast
     private var lastWidgetReloadSignature: String = ""
@@ -115,6 +116,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                     // Close our L2CAP socket cleanly on quit without dropping active audio right before exit.
                     self.endAdvancedSession(reconnect: false, resetLink: false)
                 }
+                StereoHFPController.shared.shutdownForTermination()
                 self.stopBluetoothdLogStream()
             }
         }
@@ -260,6 +262,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
         refreshHardwareMetadataIfNeeded()
         SpatialAudioController.shared.configure(macAddress: state.macAddress)
+        StereoHFPController.shared.configure(macAddress: state.macAddress)
         connectionStatusDescription = state.placementSummary
         persistAndReloadWidgets()
     }
@@ -289,7 +292,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             }
             self.didRefreshHardwareMetadata = false
             self.refreshHardwareMetadataIfNeeded()
-            SpatialAudioController.shared.configure(macAddress: addr.isEmpty ? self.state.macAddress : addr)
+            let resolvedAddr = addr.isEmpty ? self.state.macAddress : addr
+            SpatialAudioController.shared.configure(macAddress: resolvedAddr)
+            StereoHFPController.shared.configure(macAddress: resolvedAddr)
             _ = AirPodsHardwareSwitchController.setAsDefaultCoreAudioOutputDevice(
                 macAddress: addr.isEmpty ? self.state.macAddress : addr,
                 deviceName: name.isEmpty ? self.state.deviceName : name
@@ -399,6 +404,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         if state.isConnected {
             syncFromClassicPeer()
             SpatialAudioController.shared.configure(macAddress: state.macAddress)
+            StereoHFPController.shared.configure(macAddress: state.macAddress)
             // If Classic Bluetooth just connected with both buds in case, or both buds were just placed
             // into the case while connected, the lid is open unless BLE just reported LidClosed.
             if Date().timeIntervalSince(lastBLELidClosedTime) > 3.0
@@ -456,9 +462,10 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             }
         }
 
-        // Listening Mode Configs Mask (preserve user's allowOffListeningMode setting)
-        if let mask = peer.value(forKey: "listeningModeConfigs") as? UInt32, mask > 0 {
-            state.listeningModeConfigsMask = mask
+        // Listening Mode Configs Mask (stem Press-and-Hold cycle)
+        if Date().timeIntervalSince(lastUserCycleMaskChangeTime) >= 1.5,
+           let mask = peer.value(forKey: "listeningModeConfigs") as? UInt32, mask > 0 {
+            state.listeningModeConfigsMask = mask & 0x0F
         }
 
         // One-Bud ANC Mode (1 = Enabled, 2 = Disabled)
@@ -702,25 +709,36 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
     public func setAllowOffListeningMode(_ enabled: Bool) {
         state.allowOffListeningMode = enabled
-        // 15 (0x0F) = Off + ANC + Transparency + Adaptive; 14 (0x0E) = ANC + Transparency + Adaptive
-        let newMask: UInt32 = enabled ? 15 : 14
-        state.listeningModeConfigsMask = newMask
-        AirPodsHardwareSwitchController.shared.invokeUInt32Setter(
-            "setListeningModeConfigs:",
-            value: newMask,
-            macAddress: state.macAddress
-        )
         sendAACPFrame(
             AACPPacketBuilder.setAllowOffListeningMode(enabled: enabled),
             summary: "Allow 'Off' Listening Mode → \(enabled ? "ON" : "OFF")"
         )
-        sendAACPFrame(
-            AACPPacketBuilder.controlCommand(.listeningModeCycleMask, d0: UInt8(newMask)),
-            summary: "Listening Mode Cycle Mask → \(String(format: "0x%02X", newMask))"
-        )
+        // Preserve the user's stem Press-and-Hold cycle! Only strip the `Off` bit (`0x01`)
+        // when disabling Off mode; never turn on ANC/Transparency/Adaptive bits they didn't choose.
+        if !enabled && (state.listeningModeConfigsMask & ListeningMode.off.cycleMaskBit) != 0 {
+            let updatedMask = ListeningMode.cycleMaskClearingOff(state.listeningModeConfigsMask)
+            setListeningModeCycleMask(updatedMask)
+        }
         if !enabled && state.listeningMode == .off {
             setListeningMode(.adaptive)
         }
+        persistAndReloadWidgets()
+    }
+
+    public func setListeningModeCycleMask(_ mask: UInt32) {
+        let clamped = mask & 0x0F
+        guard clamped.nonzeroBitCount >= 2 else { return }
+        lastUserCycleMaskChangeTime = Date()
+        state.listeningModeConfigsMask = clamped
+        AirPodsHardwareSwitchController.shared.invokeUInt32Setter(
+            "setListeningModeConfigs:",
+            value: clamped,
+            macAddress: state.macAddress
+        )
+        sendAACPFrame(
+            AACPPacketBuilder.controlCommand(.listeningModeCycleMask, d0: UInt8(clamped)),
+            summary: "Stem Cycle Mask → \(String(format: "0x%02X", clamped))"
+        )
         persistAndReloadWidgets()
     }
 
@@ -1070,6 +1088,10 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             case .adaptiveVolumeConfig:
                 if Date().timeIntervalSince(lastUserPersonalizedVolumeChangeTime) >= 1.5 {
                     state.personalizedVolumeEnabled = (first == 0x01)
+                }
+            case .listeningModeCycleMask:
+                if Date().timeIntervalSince(lastUserCycleMaskChangeTime) >= 1.5, first > 0 {
+                    state.listeningModeConfigsMask = UInt32(first & 0x0F)
                 }
             case .allowOffListeningMode:
                 state.allowOffListeningMode = (first == 0x01)

@@ -5,6 +5,7 @@ import SwiftUI
 public struct MenuBarPopoverView: View {
     @ObservedObject var manager: AirPodsPro3BluetoothManager
     @ObservedObject private var spatialController = SpatialAudioController.shared
+    @ObservedObject private var stereoHFP = StereoHFPController.shared
     @ObservedObject private var systemManager = SystemPermissionsAndLoginManager.shared
     @Environment(\.openWindow) private var openWindow
 
@@ -141,17 +142,15 @@ public struct MenuBarPopoverView: View {
                     .disabled(manager.aacpSessionPhase == .restoring || (!manager.advancedSessionActive && !manager.state.isConnected))
                 }
 
-                // Adaptive slider section — resizes cleanly in lockstep with MenuBarExtra's NSWindow
-                // (never fights NSWindow with a mismatched SwiftUI height animation) and fades opacity cleanly in.
-                if showAdaptiveSlider {
-                    AdaptiveSliderRevealRow(
-                        ancStrength: manager.state.adaptiveNoiseStrength,
-                        onChange: { strength, immediate in
-                            manager.setAdaptiveNoiseStrength(strength, immediate: immediate)
-                        }
-                    )
-                    .transition(.identity)
-                }
+                // ProMotion 120Hz frame-stepped drawer: updates MenuBarExtra's real NSWindow height smoothly
+                // on every vsync frame (zero SwiftUI-vs-NSWindow fight, zero flying buttons, solid opaque thumb).
+                SmoothAdaptiveDrawer(
+                    isExpanded: showAdaptiveSlider,
+                    ancStrength: manager.state.adaptiveNoiseStrength,
+                    onChange: { strength, immediate in
+                        manager.setAdaptiveNoiseStrength(strength, immediate: immediate)
+                    }
+                )
 
                 Divider()
                     .padding(.vertical, 8)
@@ -224,6 +223,29 @@ public struct MenuBarPopoverView: View {
 
             // 5. Rest of the options
 
+            HStack(spacing: 6) {
+                Text("High Stereo Mic (48 kHz)")
+                    .font(.system(size: 12))
+                    .lineLimit(1)
+                stereoHFPStatusBadge
+                Spacer(minLength: 4)
+                Toggle("", isOn: Binding(
+                    get: { stereoHFP.isEnabled },
+                    set: { stereoHFP.isEnabled = $0 }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
+                .disabled((!manager.state.isConnected || !stereoHFP.isSupported) && !stereoHFP.isEnabled)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.primary.opacity(0.05))
+            )
+            .help(stereoHFP.state.detailText)
+
             cleanToggleRow(
                 title: "Noise Cancellation with One AirPod",
                 isOn: Binding(
@@ -272,7 +294,43 @@ public struct MenuBarPopoverView: View {
         .onAppear {
             manager.pollLiveHardwareState()
             spatialController.configure(macAddress: manager.state.macAddress)
+            stereoHFP.configure(macAddress: manager.state.macAddress)
+            stereoHFP.refreshDevices()
             systemManager.refreshStatus()
+        }
+    }
+
+    @ViewBuilder
+    private var stereoHFPStatusBadge: some View {
+        switch stereoHFP.state {
+        case .activeHighStereo:
+            Text("48 kHz")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(Color(nsColor: .systemGreen))
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color(nsColor: .systemGreen).opacity(0.16)))
+        case .enabling, .disabling:
+            ProgressView()
+                .controlSize(.mini)
+                .scaleEffect(0.65)
+                .frame(width: 10, height: 10)
+        case .blockedByBluetoothHID, .pendingAudioPause, .pendingMicReset, .activeLowOrDegraded:
+            Text(stereoHFP.state.badgeText)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(Color(nsColor: .systemOrange))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color(nsColor: .systemOrange).opacity(0.16)))
+        case .waitingForOtherDevice, .pausedForIdleOrLock:
+            Text(stereoHFP.state.badgeText)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color.primary.opacity(0.08)))
+        case .off, .unavailable:
+            EmptyView()
         }
     }
 
@@ -428,10 +486,8 @@ public struct SequoiaListeningModeButtons: View {
             }
         }
         .disabled(!isEnabled)
-        // Scoped opacity-only animation: NEVER animates frame/Y-position when MenuBarExtra resizes.
-        .animation(.easeOut(duration: 0.16)) { view in
-            view.opacity(isEnabled ? 1.0 : 0.45)
-        }
+        .opacity(isEnabled ? 1.0 : 0.45)
+        .transaction { $0.animation = nil }
     }
 
     @ViewBuilder
@@ -452,28 +508,21 @@ public struct SequoiaListeningModeButtons: View {
                     .minimumScaleFactor(0.75)
                     .frame(height: 13)
             }
-            .transaction { $0.animation = nil }
             .frame(maxWidth: .infinity)
             .frame(height: 54)
             .padding(.horizontal, 2)
-            .background {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(Color.primary.opacity(0.07))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .stroke(Color.primary.opacity(0.10), lineWidth: 0.7)
-                        )
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(Color.accentColor)
-                        .animation(.easeOut(duration: 0.16)) { view in
-                            view.opacity(isSelected ? 1.0 : 0.0)
-                        }
-                }
-            }
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.07))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(Color.primary.opacity(isSelected ? 0.0 : 0.10), lineWidth: 0.7)
+                    )
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .transaction { $0.animation = nil }
         .accessibilityLabel(title(for: mode))
     }
 
@@ -539,9 +588,8 @@ public struct SequoiaSpatialAudioCard: View {
                 }
             }
             .disabled(!isInteractive)
-            .animation(.easeOut(duration: 0.16)) { view in
-                view.opacity(isInteractive ? 1.0 : 0.45)
-            }
+            .opacity(isInteractive ? 1.0 : 0.45)
+            .transaction { $0.animation = nil }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -570,28 +618,21 @@ public struct SequoiaSpatialAudioCard: View {
                     .minimumScaleFactor(0.8)
                     .frame(height: 12)
             }
-            .transaction { $0.animation = nil }
             .frame(maxWidth: .infinity)
             .frame(height: 42)
             .padding(.horizontal, 2)
-            .background {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.primary.opacity(0.07))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(Color.primary.opacity(0.10), lineWidth: 0.7)
-                        )
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.accentColor)
-                        .animation(.easeOut(duration: 0.16)) { view in
-                            view.opacity(isSelected ? 1.0 : 0.0)
-                        }
-                }
-            }
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.07))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(Color.primary.opacity(isSelected ? 0.0 : 0.10), lineWidth: 0.7)
+                    )
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .transaction { $0.animation = nil }
         .disabled(isHeadTrackDisabled)
         .opacity(isHeadTrackDisabled ? 0.5 : 1.0)
         .help(
@@ -686,28 +727,90 @@ public struct SequoiaVolumeSlider: View {
     }
 }
 
-private struct AdaptiveSliderRevealRow: View {
+/// Frame-stepped ProMotion drawer that smoothly interpolates its real SwiftUI layout height
+/// (`0 <-> 58`) on every display vsync so `MenuBarExtra`'s `NSWindow` glides open/closed in
+/// exact lockstep with zero content squash, zero flying buttons, and a composited 100%-opaque thumb.
+private struct SmoothAdaptiveDrawer: View {
+    let isExpanded: Bool
     let ancStrength: Int
     let onChange: (Int, Bool) -> Void
-    @State private var appeared = false
+
+    private static let expandedHeight: CGFloat = 58
+    private static let duration: TimeInterval = 0.18
+
+    @State private var fromHeight: CGFloat = 0
+    @State private var toHeight: CGFloat = 0
+    @State private var startDate: Date = .distantPast
+    @State private var isAnimating: Bool = false
+    @State private var didInitialize: Bool = false
+
+    private func height(at date: Date) -> CGFloat {
+        guard isAnimating else { return toHeight }
+        let elapsed = date.timeIntervalSince(startDate)
+        let t = max(0.0, min(1.0, elapsed / Self.duration))
+        // Smooth cubic ease-out: snappy launch, crisp settle with zero overshoot.
+        let eased = 1.0 - pow(1.0 - t, 3.0)
+        return fromHeight + (toHeight - fromHeight) * CGFloat(eased)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Divider()
-                .padding(.top, 8)
-            SequoiaAdaptiveSlider(
-                ancStrength: ancStrength,
-                showHeader: false,
-                isGreyedOut: false,
-                onChange: onChange
-            )
-        }
-        .frame(height: 58, alignment: .top)
-        .animation(.easeOut(duration: 0.14)) { view in
-            view.opacity(appeared ? 1.0 : 0.0)
+        TimelineView(.animation(paused: !isAnimating)) { timeline in
+            let currentH = didInitialize ? height(at: timeline.date) : (isExpanded ? Self.expandedHeight : 0)
+            let progress = max(0.0, min(1.0, Double(currentH / Self.expandedHeight)))
+            let isDone = isAnimating && timeline.date.timeIntervalSince(startDate) >= Self.duration
+
+            Group {
+                if currentH > 0.5 {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Divider()
+                            .padding(.top, 8)
+                        SequoiaAdaptiveSlider(
+                            ancStrength: ancStrength,
+                            showHeader: false,
+                            isGreyedOut: false,
+                            onChange: onChange
+                        )
+                    }
+                    .frame(height: Self.expandedHeight, alignment: .top)
+                    // Composite into a single layer BEFORE fading opacity so the white circular
+                    // thumb stays 100% solid opaque (the red track never bleeds through it).
+                    .compositingGroup()
+                    .opacity(progress)
+                }
+            }
+            .frame(height: currentH, alignment: .top)
+            .clipped()
+            .allowsHitTesting(isExpanded && progress > 0.85)
+            .transaction { $0.animation = nil }
+            .onChange(of: isDone) { _, done in
+                if done {
+                    fromHeight = toHeight
+                    isAnimating = false
+                }
+            }
         }
         .onAppear {
-            appeared = true
+            let initial: CGFloat = isExpanded ? Self.expandedHeight : 0
+            fromHeight = initial
+            toHeight = initial
+            isAnimating = false
+            didInitialize = true
+        }
+        .onChange(of: isExpanded) { _, expanded in
+            let now = Date()
+            let current = didInitialize ? height(at: now) : (expanded ? 0 : Self.expandedHeight)
+            let target: CGFloat = expanded ? Self.expandedHeight : 0
+            didInitialize = true
+            guard abs(current - target) > 0.5 else {
+                fromHeight = target
+                toHeight = target
+                isAnimating = false
+                return
+            }
+            fromHeight = current
+            toHeight = target
+            startDate = now
+            isAnimating = true
         }
     }
 }

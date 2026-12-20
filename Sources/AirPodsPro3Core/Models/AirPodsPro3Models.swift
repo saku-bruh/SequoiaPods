@@ -95,6 +95,36 @@ public enum ListeningMode: UInt8, CaseIterable, Codable, Sendable, Identifiable 
         case .adaptive: return "waveform.badge.magnifyingglass"
         }
     }
+
+    /// Bitmask bit in AACP `0x1A` (`listeningModeCycleMask`) & `CBClassicPeer.listeningModeConfigs`.
+    public var cycleMaskBit: UInt32 {
+        switch self {
+        case .off: return 0x01
+        case .anc: return 0x02
+        case .transparency: return 0x04
+        case .adaptive: return 0x08
+        }
+    }
+
+    /// Computes a new stem Press-and-Hold cycle mask when toggling `mode`, enforcing Apple's
+    /// hardware rule that at least 2 listening modes remain selected in the cycle.
+    public static func toggledCycleMask(_ currentMask: UInt32, mode: ListeningMode) -> UInt32? {
+        let base = currentMask & 0x0F
+        let bit = mode.cycleMaskBit
+        let next = (base & bit) != 0 ? (base & ~bit) : (base | bit)
+        guard next.nonzeroBitCount >= 2 else { return nil }
+        return next
+    }
+
+    /// Clears only the `Off` bit (`0x01`) from `currentMask` without turning on any modes
+    /// the user didn't enable (falls back to ANC + Transparency `0x06` only if <2 modes would remain).
+    public static func cycleMaskClearingOff(_ currentMask: UInt32) -> UInt32 {
+        let cleared = (currentMask & 0x0F) & ~ListeningMode.off.cycleMaskBit
+        if cleared.nonzeroBitCount >= 2 {
+            return cleared
+        }
+        return cleared | ListeningMode.anc.cycleMaskBit | ListeningMode.transparency.cycleMaskBit
+    }
 }
 
 public enum MicrophoneMode: UInt8, CaseIterable, Codable, Sendable, Identifiable {
