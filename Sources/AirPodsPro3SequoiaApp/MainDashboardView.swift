@@ -110,7 +110,7 @@ public struct MainDashboardView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Advanced DSP Session")
                                     .font(.system(size: 12, weight: .medium))
-                                Text("Takes over AACP from macOS (~2s reconnect). Handoff & Control Center pause while on.")
+                                Text("Claims AACP without dropping audio. Handoff & Control Center pause while on (~3s reconnect when turned off).")
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -129,7 +129,7 @@ public struct MainDashboardView: View {
                             .toggleStyle(.switch)
                             .controlSize(.small)
                             .labelsHidden()
-                            .disabled(!manager.advancedSessionActive && !manager.state.isConnected)
+                            .disabled(manager.aacpSessionPhase == .restoring || (!manager.advancedSessionActive && !manager.state.isConnected))
                         }
 
                         // Live Honest Session Status Pill
@@ -156,7 +156,6 @@ public struct MainDashboardView: View {
                                     manager.retryAdvancedSession()
                                 }
                                 .controlSize(.small)
-                                .disabled(!manager.state.isConnected)
                             }
                         }
                         .padding(.horizontal, 9)
@@ -415,7 +414,7 @@ public struct MainDashboardView: View {
     @ViewBuilder
     private var aacpStatusIndicator: some View {
         switch manager.aacpSessionPhase {
-        case .takingOver, .verifying:
+        case .takingOver, .verifying, .restoring:
             ProgressView()
                 .controlSize(.mini)
                 .scaleEffect(0.75)
@@ -431,7 +430,7 @@ public struct MainDashboardView: View {
         switch manager.aacpSessionPhase {
         case .inactive:
             return .secondary
-        case .takingOver, .verifying:
+        case .takingOver, .verifying, .restoring:
             return Color(nsColor: .systemOrange)
         case .active:
             return Color(nsColor: .systemGreen)

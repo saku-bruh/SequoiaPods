@@ -299,8 +299,9 @@ struct AirPodsPro3ProtocolRunner {
 
         // 15. Test AACP Session Phase & 0x2E Adaptive Audio Round-Trip Parsing
         check(AACPSessionPhase.inactive.isActive == false && AACPSessionPhase.inactive.isInFlight == false, "Inactive phase flags")
-        check(AACPSessionPhase.takingOver("Reconnecting…").isInFlight == true && AACPSessionPhase.takingOver("Reconnecting…").isActive == false, "TakingOver phase flags")
+        check(AACPSessionPhase.takingOver("Claiming…").isInFlight == true && AACPSessionPhase.takingOver("Claiming…").isActive == false, "TakingOver phase flags")
         check(AACPSessionPhase.verifying.isInFlight == true && AACPSessionPhase.verifying.isActive == false, "Verifying phase flags")
+        check(AACPSessionPhase.restoring.isInFlight == true && AACPSessionPhase.restoring.isActive == false, "Restoring phase flags")
         check(AACPSessionPhase.active.isActive == true && AACPSessionPhase.active.isInFlight == false, "Active phase flags")
         check(AACPSessionPhase.rejected("ignored").isActive == false && AACPSessionPhase.rejected("ignored").isInFlight == false, "Rejected phase flags")
         let adaptive75Frame = AACPPacketBuilder.setAdaptiveANCStrength(75)
@@ -308,6 +309,31 @@ struct AirPodsPro3ProtocolRunner {
             check(id == .autoANCStrength && vals.first == 25, "75% UI Adaptive must encode/parse as wire byte 25 (100 - 75)")
         } else {
             check(false, "Failed to parse 0x2E Adaptive Audio frame")
+        }
+
+        // 16. Test Non-Overlapping AACP Frame Extraction on Live `04 00 04 00 04 00` Battery + Coalesced Control Frames
+        let liveBatteryAndControl: [UInt8] = [
+            // Battery Notification (opcode 0x0004): R=100% notCharging, L=80% charging, Case=disconnected
+            0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03,
+            0x02, 0x01, 0x64, 0x02, 0x01,
+            0x04, 0x01, 0x50, 0x01, 0x01,
+            0x08, 0x01, 0x00, 0x04, 0x01,
+            // Coalesced Control Command (0x2E Adaptive Strength = wire 25 -> 75% UI)
+            0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x2E, 0x19, 0x00, 0x00, 0x00
+        ]
+        let splitFrames = AirPodsHardwareSwitchController.extractAACPFrames(from: liveBatteryAndControl)
+        check(splitFrames.count == 2, "Must extract exactly 2 frames without mis-splitting 04 00 04 00 04 00 battery header (got \(splitFrames.count))")
+        if splitFrames.count == 2 {
+            if case .batteryUpdate(let readings)? = AACPPacketParser.parse(splitFrames[0]) {
+                check(readings.count == 3 && readings[0].level == 100 && readings[1].level == 80, "Battery frame must preserve opcode 0x0004 and decode R=100%, L=80%")
+            } else {
+                check(false, "First split frame failed to parse as .batteryUpdate")
+            }
+            if case .controlCommandUpdate(let cmd, let vals)? = AACPPacketParser.parse(splitFrames[1]) {
+                check(cmd == .autoANCStrength && vals.first == 0x19, "Second coalesced frame must parse as 0x2E=25")
+            } else {
+                check(false, "Second split frame failed to parse as .controlCommandUpdate")
+            }
         }
 
         print("ALL \(passed) SEQUOIAPODS TELEMETRY, IN-EAR, OPTIMIZED CHARGING & ACCENT COLOR CHECKS PASSED.")

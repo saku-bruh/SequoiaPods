@@ -281,12 +281,13 @@ public enum AACPSessionPhase: Equatable, Sendable {
     case takingOver(String)
     case verifying
     case active
+    case restoring
     case rejected(String)
     case failed(String)
 
     public var isInFlight: Bool {
         switch self {
-        case .takingOver, .verifying: return true
+        case .takingOver, .verifying, .restoring: return true
         default: return false
         }
     }
@@ -305,6 +306,8 @@ public enum AACPSessionPhase: Equatable, Sendable {
             return "Verifying H2 DSP response…"
         case .active:
             return "Connected to AirPods H2 DSP"
+        case .restoring:
+            return "Restoring macOS Handoff & Control Center…"
         case .rejected(let detail):
             return detail
         case .failed(let detail):

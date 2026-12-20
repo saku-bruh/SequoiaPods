@@ -107,7 +107,8 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.advancedSessionActive {
-                    self.endAdvancedSession(reconnect: true)
+                    // Close our L2CAP socket cleanly on quit without dropping active audio right before exit.
+                    self.endAdvancedSession(reconnect: false, resetLink: false)
                 }
                 self.stopBluetoothdLogStream()
             }
@@ -156,10 +157,13 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         AirPodsHardwareSwitchController.shared.onPhaseChanged = { [weak self] phase in
             guard let self else { return }
             self.aacpSessionPhase = phase
-            self.advancedSessionActive = (phase != .inactive)
+            self.advancedSessionActive = (phase != .inactive && phase != .restoring)
             if !phase.isActive && self.state.heartRateMonitoringEnabled {
                 self.state.heartRateMonitoringEnabled = false
                 self.state.latestHeartRate = nil
+            }
+            if phase == .inactive {
+                self.pollLiveHardwareState()
             }
         }
         AirPodsHardwareSwitchController.shared.onTrafficUpdated = { [weak self] in
@@ -223,10 +227,6 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                     deviceName: state.deviceName
                 )
                 syncFromClassicPeer()
-                AirPodsHardwareSwitchController.shared.ensureAACPChannelOpen(
-                    macAddress: state.macAddress,
-                    keepHeartRateOff: !state.heartRateMonitoringEnabled
-                )
             } else {
                 state.isConnected = false
                 state.isLeftInEar = false
@@ -274,10 +274,6 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                 macAddress: addr.isEmpty ? self.state.macAddress : addr,
                 deviceName: name.isEmpty ? self.state.deviceName : name
             )
-            // If an AACP takeover is racing bluetoothd, open PSM 0x1001 with 0ms latency right on connect!
-            AirPodsHardwareSwitchController.shared.notifyClassicDeviceConnected(
-                macAddress: addr.isEmpty ? self.state.macAddress : addr
-            )
             self.pollLiveHardwareState()
         }
     }
@@ -302,14 +298,16 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         _ notification: IOBluetoothUserNotification?,
         device: IOBluetoothDevice?
     ) {
+        // Immediately wake any full-ACL-release wait in AirPodsHardwareSwitchController (0ms latency).
+        AirPodsHardwareSwitchController.notifyClassicDeviceDisconnected()
         Task { @MainActor [weak self] in
             guard let self else { return }
-            // Do not cancel an intentional disconnect performed while racing bluetoothd for AACP.
+            // Do not flicker UI or cancel an intentional disconnect while restoring bluetoothd.
             if AirPodsHardwareSwitchController.shared.isExpectingTakeoverDisconnect {
                 return
             }
             if self.advancedSessionActive {
-                self.endAdvancedSession(reconnect: false)
+                self.endAdvancedSession(reconnect: false, resetLink: false)
             }
             self.hasReceivedLiveL2CAPBattery = false
             self.state.isConnected = false
@@ -357,10 +355,6 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             // (powerd keeps stale accessory entries for 10-30s after the case is closed).
             if classicConnected {
                 state.isConnected = true
-                AirPodsHardwareSwitchController.shared.ensureAACPChannelOpen(
-                    macAddress: state.macAddress,
-                    keepHeartRateOff: !state.heartRateMonitoringEnabled
-                )
             } else {
                 hasReceivedLiveL2CAPBattery = false
                 state.isConnected = false
@@ -777,19 +771,22 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         )
     }
 
-    /// `reconnect: true` drops and rebuilds Classic Bluetooth so macOS `bluetoothd` restores native
-    /// Handoff, battery, and Control Center noise control cleanly; `false` tears down without reconnecting.
-    public func endAdvancedSession(reconnect: Bool) {
+    /// `reconnect: true` closes our L2CAP channel and resets Classic Bluetooth (waiting for true ACL
+    /// release before reconnecting) so macOS `bluetoothd` restores native Handoff & Control Center cleanly.
+    public func endAdvancedSession(reconnect: Bool, resetLink: Bool = true) {
         let needsHRMFlush = state.heartRateMonitoringEnabled
         if needsHRMFlush {
             stopHeartRateSession()
         }
         advancedSessionActive = false
-        aacpSessionPhase = .inactive
+        if !reconnect || !resetLink {
+            aacpSessionPhase = .inactive
+        }
         aacpTrafficSummary = ""
         AirPodsHardwareSwitchController.shared.endAACPSession(
             macAddress: state.macAddress,
             reconnect: reconnect,
+            resetLink: resetLink,
             flushDelay: needsHRMFlush ? 0.18 : 0
         )
         persistAndReloadWidgets()
