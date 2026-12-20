@@ -70,7 +70,17 @@ public struct MenuBarPopoverView: View {
             // 1. Sound (Volume)
             SequoiaVolumeSlider()
 
-            // 2. Sound Modes (Off / Transparency / Adaptive / Noise Cancellation)
+            // 2. Spatial Audio (Dolby Atmos / Multichannel & Spatialize Stereo: Off / Fixed / Head Tracked)
+            // Controlled natively via CoreAudio HAL (BTAudioHALPlugin) — zero AACP takeover, works alongside Handoff.
+            SequoiaSpatialAudioCard(
+                status: spatialController.status,
+                isConnected: manager.state.isConnected,
+                onSelectMode: { mode in
+                    spatialController.setMode(mode)
+                }
+            )
+
+            // 3. Sound Modes (Off / Transparency / Adaptive / Noise Cancellation)
             // Goes through CBClassicPeer, which bluetoothd owns, so Handoff and Control Center keep working.
             // Disabled while both AirPods are in the case or disconnected; enabled as soon as at least one bud is in ear.
             SequoiaListeningModeButtons(
@@ -82,7 +92,7 @@ public struct MenuBarPopoverView: View {
                 }
             )
 
-            // 3. Adaptive Audio (AACP) — Adaptive Noise Slider & Conversational Awareness
+            // 4. Adaptive Audio (AACP) — Adaptive Noise Slider & Conversational Awareness
             let showAdaptiveSlider = manager.aacpSessionPhase.isActive
                 && manager.state.listeningMode == .adaptive
                 && manager.state.canControlListeningMode
@@ -189,16 +199,6 @@ public struct MenuBarPopoverView: View {
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.primary.opacity(0.05))
-            )
-
-            // 4. Spatial Audio (Dolby Atmos / Multichannel & Spatialize Stereo: Off / Fixed / Head Tracked)
-            // Controlled natively via CoreAudio HAL (BTAudioHALPlugin) — zero AACP takeover, works alongside Handoff.
-            SequoiaSpatialAudioCard(
-                status: spatialController.status,
-                isConnected: manager.state.isConnected,
-                onSelectMode: { mode in
-                    spatialController.setMode(mode)
-                }
             )
 
             // 5. Rest of the options
