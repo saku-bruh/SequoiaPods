@@ -67,8 +67,11 @@ public struct MenuBarPopoverView: View {
                     .fill(Color.primary.opacity(0.06))
             )
 
-            // Off / Transparency / Adaptive / Noise Cancellation, through CBClassicPeer, which
-            // bluetoothd owns, so handoff and Control Center keep working.
+            // 1. Sound (Volume)
+            SequoiaVolumeSlider()
+
+            // 2. Sound Modes (Off / Transparency / Adaptive / Noise Cancellation)
+            // Goes through CBClassicPeer, which bluetoothd owns, so Handoff and Control Center keep working.
             // Disabled while both AirPods are in the case or disconnected; enabled as soon as at least one bud is in ear.
             SequoiaListeningModeButtons(
                 listeningMode: manager.state.listeningMode,
@@ -79,21 +82,12 @@ public struct MenuBarPopoverView: View {
                 }
             )
 
-            // Native macOS Spatial Audio (Dolby Atmos / Multichannel & Spatialize Stereo: Off / Fixed / Head Tracked)
-            // Controlled directly via CoreAudio HAL (BTAudioHALPlugin) — zero AACP takeover, works alongside Handoff!
-            SequoiaSpatialAudioCard(
-                status: spatialController.status,
-                isConnected: manager.state.isConnected,
-                onSelectMode: { mode in
-                    spatialController.setMode(mode)
-                }
-            )
+            // 3. Adaptive Audio (AACP) — Adaptive Noise Slider & Conversational Awareness
+            let showAdaptiveSlider = manager.aacpSessionPhase.isActive
+                && manager.state.listeningMode == .adaptive
+                && manager.state.canControlListeningMode
 
-            SequoiaVolumeSlider()
-
-            // Adaptive Audio & Conversational Awareness (AACP H2 DSP Controls)
-            // Height is strictly invariant across listening modes so switching Off/Transparency/Adaptive/ANC never shifts layout.
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 7) {
                     popoverAACPIndicator
                     VStack(alignment: .leading, spacing: 1) {
@@ -137,7 +131,27 @@ public struct MenuBarPopoverView: View {
                     .disabled(manager.aacpSessionPhase == .restoring || (!manager.advancedSessionActive && !manager.state.isConnected))
                 }
 
+                // Smoothly collapsible Adaptive slider drawer (stays mounted so GeometryReader never jumps on reveal).
+                VStack(alignment: .leading, spacing: 8) {
+                    Divider()
+                        .padding(.top, 8)
+                    SequoiaAdaptiveSlider(
+                        ancStrength: manager.state.adaptiveNoiseStrength,
+                        showHeader: false,
+                        isGreyedOut: false,
+                        onChange: { strength, immediate in
+                            manager.setAdaptiveNoiseStrength(strength, immediate: immediate)
+                        }
+                    )
+                }
+                .frame(height: showAdaptiveSlider ? 58 : 0, alignment: .top)
+                .opacity(showAdaptiveSlider ? 1 : 0)
+                .clipped()
+                .allowsHitTesting(showAdaptiveSlider)
+                .animation(.snappy(duration: 0.20, extraBounce: 0), value: showAdaptiveSlider)
+
                 Divider()
+                    .padding(.vertical, 8)
 
                 // Conversational Awareness toggle — always visible in popover; auto-starts zero-drop AACP if toggled while off.
                 HStack(spacing: 6) {
@@ -169,20 +183,6 @@ public struct MenuBarPopoverView: View {
                     .labelsHidden()
                     .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring)
                 }
-
-                if manager.aacpSessionPhase.isActive
-                    && manager.state.listeningMode == .adaptive
-                    && manager.state.canControlListeningMode {
-                    Divider()
-                    SequoiaAdaptiveSlider(
-                        ancStrength: manager.state.adaptiveNoiseStrength,
-                        showHeader: false,
-                        isGreyedOut: false,
-                        onChange: { strength, immediate in
-                            manager.setAdaptiveNoiseStrength(strength, immediate: immediate)
-                        }
-                    )
-                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -190,6 +190,18 @@ public struct MenuBarPopoverView: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.primary.opacity(0.05))
             )
+
+            // 4. Spatial Audio (Dolby Atmos / Multichannel & Spatialize Stereo: Off / Fixed / Head Tracked)
+            // Controlled natively via CoreAudio HAL (BTAudioHALPlugin) — zero AACP takeover, works alongside Handoff.
+            SequoiaSpatialAudioCard(
+                status: spatialController.status,
+                isConnected: manager.state.isConnected,
+                onSelectMode: { mode in
+                    spatialController.setMode(mode)
+                }
+            )
+
+            // 5. Rest of the options
 
             cleanToggleRow(
                 title: "Noise Cancellation with One AirPod",
@@ -235,7 +247,7 @@ public struct MenuBarPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 356)
+        .frame(width: 356, alignment: .top)
         .onAppear {
             manager.pollLiveHardwareState()
             spatialController.configure(macAddress: manager.state.macAddress)
@@ -285,13 +297,13 @@ public struct MenuBarPopoverView: View {
     private var popoverAACPTitle: String {
         switch manager.aacpSessionPhase {
         case .inactive:
-            return "Adaptive & DSP (AACP)"
+            return "Adaptive Audio (AACP)"
         case .takingOver(let detail):
             return detail
         case .verifying:
-            return "Verifying H2 DSP…"
+            return "Connecting to AirPods…"
         case .active:
-            return "Adaptive & DSP (AACP)"
+            return "Adaptive Audio (AACP)"
         case .restoring:
             return "Restoring macOS Handoff…"
         case .rejected, .failed:

@@ -115,7 +115,7 @@ public struct MainDashboardView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Advanced DSP Session")
+                                Text("Adaptive Audio (AACP)")
                                     .font(.system(size: 12, weight: .medium))
                                 Text("Claims AACP without dropping audio. Handoff & Control Center pause while on (~3s reconnect when turned off).")
                                     .font(.system(size: 10.5))
