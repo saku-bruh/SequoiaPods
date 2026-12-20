@@ -64,12 +64,14 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     private var pollTimer: Timer?
     private var lastUserModeChangeTime: Date = .distantPast
     private var lastUserConversationalChangeTime: Date = .distantPast
+    private var lastUserPersonalizedVolumeChangeTime: Date = .distantPast
     private var lastWidgetReloadSignature: String = ""
     private var hasReceivedLiveL2CAPBattery: Bool = false
     private var lastBLELidClosedTime: Date = .distantPast
     private var pendingAdaptiveSendWorkItem: DispatchWorkItem?
     private var pendingAdaptivePersistWorkItem: DispatchWorkItem?
     private var pendingConversationalAwareness: Bool?
+    private var pendingPersonalizedVolume: Bool?
     private var blePeekCentral: CBCentralManager?
     private var lastBLEPeekTime: Date = .distantPast
     private var logStreamProcess: Process?
@@ -161,11 +163,18 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             guard let self else { return }
             self.aacpSessionPhase = phase
             self.advancedSessionActive = (phase != .inactive && phase != .restoring)
-            if phase.isActive, let pendingCA = self.pendingConversationalAwareness {
+            if phase.isActive {
+                if let pendingCA = self.pendingConversationalAwareness {
+                    self.pendingConversationalAwareness = nil
+                    self.setConversationalAwareness(pendingCA)
+                }
+                if let pendingPV = self.pendingPersonalizedVolume {
+                    self.pendingPersonalizedVolume = nil
+                    self.setPersonalizedVolume(pendingPV)
+                }
+            } else if !phase.isInFlight {
                 self.pendingConversationalAwareness = nil
-                self.setConversationalAwareness(pendingCA)
-            } else if !phase.isActive && !phase.isInFlight {
-                self.pendingConversationalAwareness = nil
+                self.pendingPersonalizedVolume = nil
             }
             if !phase.isActive && self.state.heartRateMonitoringEnabled {
                 self.state.heartRateMonitoringEnabled = false
@@ -776,12 +785,19 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     public func setPersonalizedVolume(_ enabled: Bool) {
-        guard aacpSessionPhase.isActive else { return }
+        lastUserPersonalizedVolumeChangeTime = Date()
         state.personalizedVolumeEnabled = enabled
-        sendAACPFrame(
-            AACPPacketBuilder.setPersonalizedVolume(enabled: enabled),
-            summary: "Personalized Volume → \(enabled ? "ON" : "OFF")"
-        )
+        if aacpSessionPhase.isActive {
+            sendAACPFrame(
+                AACPPacketBuilder.setPersonalizedVolume(enabled: enabled),
+                summary: "Adaptive Volume → \(enabled ? "ON" : "OFF")"
+            )
+        } else if state.isConnected {
+            pendingPersonalizedVolume = enabled
+            if !aacpSessionPhase.isInFlight {
+                startAdvancedSession()
+            }
+        }
         persistAndReloadWidgets()
     }
 
@@ -823,6 +839,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         pendingAdaptiveSendWorkItem?.cancel()
         pendingAdaptiveSendWorkItem = nil
         pendingConversationalAwareness = nil
+        pendingPersonalizedVolume = nil
         if state.isConversationDuckingActive || preDuckVolume != nil {
             state.isConversationDuckingActive = false
             if let restore = preDuckVolume {
@@ -1051,7 +1068,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                     state.conversationalAwarenessEnabled = (first == 0x01)
                 }
             case .adaptiveVolumeConfig:
-                state.personalizedVolumeEnabled = (first == 0x01)
+                if Date().timeIntervalSince(lastUserPersonalizedVolumeChangeTime) >= 1.5 {
+                    state.personalizedVolumeEnabled = (first == 0x01)
+                }
             case .allowOffListeningMode:
                 state.allowOffListeningMode = (first == 0x01)
             case .sleepDetectionConfig:

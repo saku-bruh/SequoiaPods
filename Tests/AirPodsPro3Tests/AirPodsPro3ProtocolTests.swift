@@ -379,6 +379,18 @@ struct AirPodsPro3ProtocolRunner {
         let idleStatus = SpatialAudioStatus(isSupported: true, isAvailable: false)
         check(idleStatus.sectionTitle == "Spatial Audio" && idleStatus.statusSubtitle == "Not Playing", "Idle Spatial Audio status must say Not Playing")
 
+        // 20. Test Entitlement-Free Spatial Client PID Validation, Ownership State (0x06), & Adaptive Volume (0x26)
+        check(SpatialAudioController.isValidSpatialClientPID(0) == false, "PID 0 must be rejected as Spatial Audio client")
+        check(SpatialAudioController.isValidSpatialClientPID(UInt32(Int32.max)) == false, "Non-existent max PID must be rejected")
+        let ownOn  = [UInt8](AACPPacketBuilder.setOwnershipState(owned: true))
+        let ownOff = [UInt8](AACPPacketBuilder.setOwnershipState(owned: false))
+        check(ownOn  == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x06, 0x01, 0x00, 0x00, 0x00], "Ownership ON must encode 0x06 = 0x01")
+        check(ownOff == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00], "Ownership OFF must encode 0x06 = 0x00")
+        let avOn  = [UInt8](AACPPacketBuilder.setPersonalizedVolume(enabled: true))
+        let avOff = [UInt8](AACPPacketBuilder.setPersonalizedVolume(enabled: false))
+        check(avOn  == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x26, 0x01, 0x00, 0x00, 0x00], "Adaptive Volume ON must encode 0x26 = 0x01")
+        check(avOff == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x26, 0x02, 0x00, 0x00, 0x00], "Adaptive Volume OFF must encode 0x26 = 0x02")
+
         print("ALL \(passed) SEQUOIAPODS TELEMETRY, IN-EAR, OPTIMIZED CHARGING & ACCENT COLOR CHECKS PASSED.")
     }
 }

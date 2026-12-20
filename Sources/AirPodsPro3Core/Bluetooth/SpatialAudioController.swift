@@ -58,8 +58,9 @@ public final class SpatialAudioController: ObservableObject {
         static let acsc: UInt32 = 0x61637363 // 'acsc' ActiveContentSpatial (active spatial client PID/ID)
 
         // Format FourCCs returned by 'spfi'
+        static let qc3: UInt32  = 0x71632B33 // 'qc+3' Enhanced AC-3 JOC (Apple Music Dolby Atmos 12ch)
         static let ec3: UInt32  = 0x65632D33 // 'ec-3' Enhanced AC-3 (Dolby Digital Plus / Dolby Atmos)
-        static let ac3: UInt32  = 0x61632D33 // 'ac-3' AC-3
+        static let ac3: UInt32  = 0x61632D33 // 'ac-3' AC-3 (Dolby Digital)
         static let apac: UInt32 = 0x61706163 // 'apac' Apple Positional Audio Codec
     }
 
@@ -117,9 +118,9 @@ public final class SpatialAudioController: ObservableObject {
         let spfi = getUInt32Property(devID, selector: FourCC.spfi) ?? 0
         let acsc = getUInt32Property(devID, selector: FourCC.acsc) ?? 0
 
-        let hasLiveClient = acsc > 0 && hasValidSpatialClient(pid: acsc)
+        let hasLiveClient = acsc > 0 && Self.isValidSpatialClientPID(acsc)
         let isAvailable = (spap != 0) && (spav != 0 || spsv != 0) && hasLiveClient
-        let isMultichannel = (spav != 0) && (spsv == 0 || spnc > 2 || spfi == FourCC.ec3 || spfi == FourCC.ac3 || spfi == FourCC.apac)
+        let isMultichannel = (spav != 0) && (spsv == 0 || spnc > 2 || spfi == FourCC.qc3 || spfi == FourCC.ec3 || spfi == FourCC.ac3 || spfi == FourCC.apac)
         let headTrackingEnabled = (htav != 0) && (htac != 0)
         let headTrackingBlocked = (htav != 0) && (htac == 0)
 
@@ -138,7 +139,7 @@ public final class SpatialAudioController: ObservableObject {
 
         let formatLabel: String? = {
             guard isAvailable else { return nil }
-            if spfi == FourCC.ec3 || spfi == FourCC.apac {
+            if spfi == FourCC.qc3 || spfi == FourCC.ec3 || spfi == FourCC.apac {
                 return "Dolby Atmos"
             }
             if spfi == FourCC.ac3 {
@@ -177,7 +178,7 @@ public final class SpatialAudioController: ObservableObject {
         let spfi = getUInt32Property(devID, selector: FourCC.spfi) ?? 0
         let acsc = getUInt32Property(devID, selector: FourCC.acsc) ?? 0
 
-        guard (spav != 0 || spsv != 0), acsc > 0, hasValidSpatialClient(pid: acsc) else {
+        guard (spav != 0 || spsv != 0), acsc > 0, Self.isValidSpatialClientPID(acsc) else {
             refresh()
             return false
         }
@@ -191,7 +192,7 @@ public final class SpatialAudioController: ObservableObject {
             }
         }
 
-        let useMultichannelSelector = (spav != 0) && (spsv == 0 || spnc > 2 || spfi == FourCC.ec3 || spfi == FourCC.ac3 || spfi == FourCC.apac)
+        let useMultichannelSelector = (spav != 0) && (spsv == 0 || spnc > 2 || spfi == FourCC.qc3 || spfi == FourCC.ec3 || spfi == FourCC.ac3 || spfi == FourCC.apac)
         let selector: AudioObjectPropertySelector = useMultichannelSelector ? FourCC.spcs : FourCC.spss
 
         var address = AudioObjectPropertyAddress(
@@ -295,7 +296,9 @@ public final class SpatialAudioController: ObservableObject {
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+            if AudioObjectHasProperty(devID, &addr) {
+                AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+            }
         }
         observedDeviceID = kAudioObjectUnknown
         deviceListenerBlock = nil
@@ -337,46 +340,91 @@ public final class SpatialAudioController: ObservableObject {
         return nil
     }
 
-    /// Verifies that the `'acsc'` client PID is alive AND resolves to a non-empty bundle identifier via
-    /// RunningBoard (`RBSProcessHandle.bundle.identifier` — the exact lookup `BTAudioHALPlugin` performs
-    /// inside `SetSpatialAudioCCState` / `SetSpatializeStereoCCState`, which dereferences NULL if absent).
-    private func hasValidSpatialClient(pid rawPID: UInt32) -> Bool {
+    /// Verifies (with zero private entitlements) that the `'acsc'` client PID is alive AND belongs
+    /// to a real bundled app / XPC service / extension (`.app`, `.xpc`, `.appex`) with a non-empty
+    /// bundle identifier.
+    ///
+    /// Note: `RBSProcessHandle` cannot be called from an unentitled third-party app (RunningBoard
+    /// returns `RBSServiceErrorDomain Code=1 "Client not entitled"` for every PID other than `getpid()`).
+    /// Instead we check `NSRunningApplication` (covers Apple Music, TV, Safari, Spotify, QuickTime, etc.)
+    /// and CoreAudio's public `kAudioHardwarePropertyProcessObjectList` + `proc_pidpath` (covers bundled
+    /// Chromium/WebKit/audio helpers while rejecting raw unbundled CLI tools like `afplay` so
+    /// `BTAudioHALPlugin` inside `coreaudiod` never dereferences a NULL bundle ID).
+    public nonisolated static func isValidSpatialClientPID(_ rawPID: UInt32) -> Bool {
         guard rawPID > 0, rawPID <= UInt32(Int32.max) else { return false }
         let pid = pid_t(rawPID)
         if kill(pid, 0) != 0 && errno != EPERM {
             return false
         }
 
-        // Replicate BTAudioHALPlugin's exact RunningBoardServices bundle lookup (`RBSProcessHandle`).
-        if let idCls = NSClassFromString("RBSProcessIdentifier") as? NSObject.Type,
-           let handleCls = NSClassFromString("RBSProcessHandle") as? NSObject.Type {
-            let idSel = NSSelectorFromString("identifierWithPid:")
-            let handleSel = NSSelectorFromString("handleForIdentifier:error:")
-            if idCls.responds(to: idSel), handleCls.responds(to: handleSel) {
-                typealias IdFn = @convention(c) (AnyObject, Selector, Int32) -> AnyObject?
-                typealias HandleFn = @convention(c) (AnyObject, Selector, AnyObject, AutoreleasingUnsafeMutablePointer<NSError?>?) -> AnyObject?
-                let idFn = unsafeBitCast(idCls.method(for: idSel), to: IdFn.self)
-                if let procID = idFn(idCls, idSel, pid) {
-                    var err: NSError?
-                    let handleFn = unsafeBitCast(handleCls.method(for: handleSel), to: HandleFn.self)
-                    if let handle = handleFn(handleCls, handleSel, procID, &err) as? NSObject,
-                       let bundle = handle.value(forKey: "bundle") as? NSObject,
-                       let ident = bundle.value(forKey: "identifier") as? String,
-                       !ident.isEmpty {
-                        return true
-                    }
-                    // RunningBoard is available and explicitly reported no bundle for this PID
-                    // (e.g. a raw CLI tool like afplay/mpv); refuse so BTAudioHALPlugin never crashes.
-                    return false
-                }
-            }
-        }
-
-        // Fallback if RunningBoard classes are unavailable on a future macOS: require NSRunningApplication bundleID.
+        // 1. Fast path: any LaunchServices / GUI application or WebKit XPC known to NSRunningApplication
+        //    (e.g. com.apple.Music, com.apple.TV, com.apple.WebKit.GPU, com.spotify.client).
         if let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, !bundleID.isEmpty {
             return true
         }
+
+        // 2. Bundled helper/XPC processes (e.g. Chrome/Helium/Electron audio helpers, arke/HAL app bundles):
+        //    require both a non-empty CoreAudio process bundle ID AND a real bundle container path.
+        if let caBundleID = coreAudioBundleID(forPID: pid), !caBundleID.isEmpty,
+           let execPath = executablePath(forPID: pid),
+           (execPath.contains(".app/") || execPath.contains(".xpc/") || execPath.contains(".appex/")) {
+            return true
+        }
+
         return false
+    }
+
+    private nonisolated static func coreAudioBundleID(forPID targetPID: pid_t) -> String? {
+        var listAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &size) == noErr,
+              size > 0 else {
+            return nil
+        }
+        let count = Int(size) / MemoryLayout<AudioObjectID>.size
+        var objects = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &size, &objects) == noErr else {
+            return nil
+        }
+
+        var pidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var bidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyBundleID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        for obj in objects {
+            var pid: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            guard AudioObjectGetPropertyData(obj, &pidAddr, 0, nil, &pidSize, &pid) == noErr,
+                  pid == targetPID else {
+                continue
+            }
+            var cfBid: Unmanaged<CFString>?
+            var bidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            guard AudioObjectGetPropertyData(obj, &bidAddr, 0, nil, &bidSize, &cfBid) == noErr,
+                  let str = cfBid?.takeRetainedValue() else {
+                return nil
+            }
+            return str as String
+        }
+        return nil
+    }
+
+    private nonisolated static func executablePath(forPID pid: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: 4096)
+        let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+        guard len > 0 else { return nil }
+        return String(cString: buf)
     }
 
     private func getUInt32Property(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> UInt32? {
@@ -554,7 +602,9 @@ public final class SystemVolumeObserver: ObservableObject {
                 mScope: kAudioDevicePropertyScopeOutput,
                 mElement: kAudioObjectPropertyElementMain
             )
-            AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+            if AudioObjectHasProperty(devID, &addr) {
+                AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+            }
         }
         observedDeviceID = kAudioObjectUnknown
         volumeListenerBlock = nil

@@ -193,6 +193,34 @@ public struct MenuBarPopoverView: View {
                     .labelsHidden()
                     .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring)
                 }
+
+                Divider()
+                    .padding(.vertical, 8)
+
+                // Adaptive Volume (Personalized Volume, AACP 0x26) — always visible in popover; auto-starts zero-drop AACP if toggled while off.
+                HStack(spacing: 6) {
+                    Text("Adaptive Volume")
+                        .font(.system(size: 12))
+                        .lineLimit(1)
+                    if !manager.aacpSessionPhase.isActive {
+                        Text("AACP")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    }
+                    Spacer(minLength: 4)
+                    Toggle("", isOn: Binding(
+                        get: { manager.state.personalizedVolumeEnabled },
+                        set: { manager.setPersonalizedVolume($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring)
+                }
+                .help("Personalized Volume — automatically adjusts media volume based on your environment")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -314,7 +342,7 @@ public struct MenuBarPopoverView: View {
     private var popoverAACPSubtitle: String {
         switch manager.aacpSessionPhase {
         case .inactive:
-            return "Adaptive noise level & Conversational Awareness"
+            return "Adaptive noise, Conversational Awareness & Volume"
         case .takingOver, .verifying:
             return "Zero-drop L2CAP claim in progress…"
         case .active:

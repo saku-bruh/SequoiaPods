@@ -226,12 +226,13 @@ public struct MainDashboardView: View {
                             Divider()
 
                             settingToggleRow(
-                                "Personalized Volume",
+                                "Adaptive Volume",
                                 isOn: Binding(
                                     get: { manager.state.personalizedVolumeEnabled },
                                     set: { manager.setPersonalizedVolume($0) }
                                 )
                             )
+                            .help("Personalized Volume — automatically adjusts media volume based on your environment")
 
                             Divider()
 

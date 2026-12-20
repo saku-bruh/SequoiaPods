@@ -100,6 +100,10 @@ public struct AACPPacketBuilder: Sendable {
 
     // MARK: - AirPods Pro 3 Feature Control Builders
 
+    public static func setOwnershipState(owned: Bool) -> Data {
+        controlCommand(.ownershipState, d0: owned ? 0x01 : 0x00)
+    }
+
     public static func setListeningMode(_ mode: ListeningMode) -> Data {
         controlCommand(.listeningMode, d0: mode.rawValue)
     }

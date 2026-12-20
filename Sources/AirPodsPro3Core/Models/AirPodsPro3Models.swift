@@ -171,6 +171,7 @@ public struct SpatialAudioStatus: Equatable, Sendable {
 
 public enum AACPControlCommandID: UInt8, Sendable {
     case micMode                   = 0x01
+    case ownershipState            = 0x06
     case inEarDetection            = 0x0A
     case listeningMode             = 0x0D
     case doubleTapLeft             = 0x0E
