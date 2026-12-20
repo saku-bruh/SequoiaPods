@@ -28,18 +28,6 @@ public struct MenuBarPopoverView: View {
                 }
 
                 Spacer()
-
-                if manager.aacpSessionPhase.isActive {
-                    Text("AACP")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Color(nsColor: .systemGreen))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule()
-                                .fill(Color(nsColor: .systemGreen).opacity(0.16))
-                        )
-                }
             }
 
             // Centered AirPods & Case Battery Rings Strip
@@ -90,46 +78,78 @@ public struct MenuBarPopoverView: View {
                 }
             )
 
-            // Quick Adaptive Audio strength slider shown right in the popover ONLY while
-            // an Advanced AACP session is confirmed active and Adaptive mode is selected.
-            if manager.aacpSessionPhase.isActive
-                && manager.state.listeningMode == .adaptive
-                && manager.state.canControlListeningMode {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text("Adaptive Audio")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Spacer()
-                        Text("\(manager.state.adaptiveNoiseStrength)%")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
+            // Convenient 1-click Adaptive Audio / Advanced DSP (AACP) toggle + native slider right in the popover
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 7) {
+                    popoverAACPIndicator
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(popoverAACPTitle)
+                            .font(.system(size: 12, weight: manager.aacpSessionPhase.isActive ? .semibold : .regular))
+                            .foregroundStyle(popoverAACPTitleColor)
+                            .lineLimit(1)
+                        if let subtitle = popoverAACPSubtitle {
+                            Text(subtitle)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
-                    Slider(
-                        value: Binding(
-                            get: { Double(manager.state.adaptiveNoiseStrength) },
-                            set: { manager.setAdaptiveNoiseStrength(Int($0.rounded())) }
-                        ),
-                        in: 0...100,
-                        step: 1
-                    )
+
+                    Spacer(minLength: 4)
+
+                    if case .failed = manager.aacpSessionPhase {
+                        Button("Retry") {
+                            manager.retryAdvancedSession()
+                        }
+                        .controlSize(.mini)
+                    } else if case .rejected = manager.aacpSessionPhase {
+                        Button("Retry") {
+                            manager.retryAdvancedSession()
+                        }
+                        .controlSize(.mini)
+                    }
+
+                    Toggle("", isOn: Binding(
+                        get: { manager.advancedSessionActive },
+                        set: { enabled in
+                            if enabled {
+                                manager.startAdvancedSession()
+                            } else {
+                                manager.endAdvancedSession(reconnect: true)
+                            }
+                        }
+                    ))
+                    .toggleStyle(.switch)
                     .controlSize(.small)
-                    HStack {
-                        Text("More Noise")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("Less Noise")
-                            .font(.system(size: 9.5))
+                    .labelsHidden()
+                    .disabled(manager.aacpSessionPhase == .restoring || (!manager.advancedSessionActive && !manager.state.isConnected))
+                }
+
+                if manager.aacpSessionPhase.isActive && manager.state.canControlListeningMode {
+                    if manager.state.listeningMode == .adaptive {
+                        Divider()
+                        SequoiaAdaptiveSlider(
+                            ancStrength: manager.state.adaptiveNoiseStrength,
+                            showHeader: false,
+                            onChange: { strength, immediate in
+                                manager.setAdaptiveNoiseStrength(strength, immediate: immediate)
+                            }
+                        )
+                    } else {
+                        Text("Switch to Adaptive above to adjust external noise.")
+                            .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.primary.opacity(0.05))
-                )
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.primary.opacity(0.05))
+            )
+            .animation(.snappy(duration: 0.22), value: manager.aacpSessionPhase)
+            .animation(.snappy(duration: 0.22), value: manager.state.listeningMode)
 
             SequoiaVolumeSlider()
 
@@ -200,6 +220,69 @@ public struct MenuBarPopoverView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color.primary.opacity(0.05))
         )
+    }
+
+    @ViewBuilder
+    private var popoverAACPIndicator: some View {
+        switch manager.aacpSessionPhase {
+        case .takingOver, .verifying, .restoring:
+            ProgressView()
+                .controlSize(.mini)
+                .scaleEffect(0.72)
+                .frame(width: 9, height: 9)
+        case .active:
+            Circle()
+                .fill(Color(nsColor: .systemGreen))
+                .frame(width: 7, height: 7)
+        case .failed, .rejected:
+            Circle()
+                .fill(Color(nsColor: .systemRed))
+                .frame(width: 7, height: 7)
+        case .inactive:
+            EmptyView()
+        }
+    }
+
+    private var popoverAACPTitle: String {
+        switch manager.aacpSessionPhase {
+        case .inactive:
+            return "Adaptive Audio (AACP)"
+        case .takingOver(let detail):
+            return detail
+        case .verifying:
+            return "Verifying H2 DSP…"
+        case .active:
+            return "Adaptive Audio (AACP)"
+        case .restoring:
+            return "Restoring macOS Handoff…"
+        case .rejected, .failed:
+            return "AACP Takeover Failed"
+        }
+    }
+
+    private var popoverAACPSubtitle: String? {
+        switch manager.aacpSessionPhase {
+        case .inactive:
+            if manager.state.listeningMode == .adaptive && manager.state.canControlListeningMode {
+                return "Turn on to customize Adaptive noise level"
+            }
+            return nil
+        case .active:
+            return "Handoff paused · toggle off to restore"
+        case .rejected(let detail), .failed(let detail):
+            return detail
+        default:
+            return nil
+        }
+    }
+
+    private var popoverAACPTitleColor: Color {
+        switch manager.aacpSessionPhase {
+        case .failed, .rejected:
+            return Color(nsColor: .systemRed)
+        default:
+            return .primary
+        }
     }
 }
 
@@ -394,5 +477,180 @@ public struct SequoiaVolumeSlider: View {
             guard !dragging, let v = AirPodsPro3BluetoothManager.getSystemOutputVolume() else { return }
             if abs(Double(v) - volume) > 0.005 { volume = Double(v) }
         }
+    }
+}
+
+// MARK: - Apple-Style "Customize Adaptive Audio" Slider (Less Noise · Default · More Noise)
+//
+// Wire byte on AACP 0x2E (`AUTO_ANC_STRENGTH`):
+//   100 (0x64) = Less Noise (left end, maximum Auto-ANC)
+//    50 (0x32) = Default (center detent)
+//     0 (0x00) = More Noise (right end, lets in more external sound)
+
+public struct SequoiaAdaptiveSlider: View {
+    public let ancStrength: Int
+    public let showHeader: Bool
+    public let onChange: (Int, Bool) -> Void
+
+    @State private var localNoisePos: Double? = nil
+
+    public init(
+        ancStrength: Int,
+        showHeader: Bool = true,
+        onChange: @escaping (Int, Bool) -> Void
+    ) {
+        self.ancStrength = ancStrength
+        self.showHeader = showHeader
+        self.onChange = onChange
+    }
+
+    /// Visual position `0...100`: `0` = Less Noise (left), `50` = Default (center), `100` = More Noise (right).
+    private var displayedNoisePos: Double {
+        localNoisePos ?? Double(max(0, min(100, 100 - ancStrength)))
+    }
+
+    private var displayedANCStrength: Int {
+        max(0, min(100, 100 - Int(displayedNoisePos.rounded())))
+    }
+
+    private var positionLabel: String {
+        let pos = Int(displayedNoisePos.rounded())
+        if pos <= 2 { return "Less Noise" }
+        if (48...52).contains(pos) { return "Default" }
+        if pos >= 98 { return "More Noise" }
+        return pos < 50 ? "Less Noise (\(displayedANCStrength)%)" : "More Noise (\(displayedANCStrength)%)"
+    }
+
+    private func snapNoisePosition(_ raw: Double) -> Double {
+        let clamped = max(0, min(100, raw))
+        if clamped <= 3.5 { return 0 }
+        if abs(clamped - 50) <= 3.5 { return 50 }
+        if clamped >= 96.5 { return 100 }
+        return clamped.rounded()
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if showHeader {
+                HStack {
+                    Text("Customize Adaptive Audio")
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    Text(positionLabel)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    localNoisePos = nil
+                    onChange(100, true)
+                } label: {
+                    Image(systemName: "speaker.wave.1.fill")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(displayedNoisePos <= 2 ? Color.primary : Color.secondary)
+                        .frame(width: 14, height: 14)
+                }
+                .buttonStyle(.plain)
+                .help("Less Noise (stronger noise reduction)")
+
+                GeometryReader { geo in
+                    let thumbDiameter: CGFloat = 15
+                    let thumbRadius = thumbDiameter / 2
+                    let usableWidth = max(1, geo.size.width - thumbDiameter)
+                    let fraction = CGFloat(displayedNoisePos / 100.0)
+                    let thumbX = thumbRadius + usableWidth * fraction
+                    let centerX = thumbRadius + usableWidth * 0.5
+                    let fillMinX = min(centerX, thumbX)
+                    let fillWidth = abs(thumbX - centerX)
+
+                    ZStack(alignment: .leading) {
+                        // Base capsule track
+                        Capsule()
+                            .fill(Color.primary.opacity(0.15))
+                            .frame(width: usableWidth, height: 4.5)
+                            .position(x: geo.size.width / 2, y: geo.size.height / 2)
+
+                        // Subtle 3-point detents: Less Noise (0), Default (50), More Noise (100)
+                        ForEach([0.0, 0.5, 1.0], id: \.self) { tick in
+                            Capsule()
+                                .fill(Color.primary.opacity(tick == 0.5 ? 0.35 : 0.22))
+                                .frame(width: 2, height: tick == 0.5 ? 10 : 8)
+                                .position(x: thumbRadius + usableWidth * CGFloat(tick), y: geo.size.height / 2)
+                        }
+
+                        // Bidirectional accent highlight from Default center to thumb
+                        if fillWidth > 1 {
+                            Capsule()
+                                .fill(Color.accentColor)
+                                .frame(width: fillWidth, height: 4.5)
+                                .position(x: fillMinX + fillWidth / 2, y: geo.size.height / 2)
+                        }
+
+                        // Smooth circular thumb
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: thumbDiameter, height: thumbDiameter)
+                            .overlay(
+                                Circle()
+                                    .stroke(Color.black.opacity(0.12), lineWidth: 0.5)
+                            )
+                            .shadow(color: .black.opacity(0.28), radius: 2, y: 1)
+                            .position(x: thumbX, y: geo.size.height / 2)
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let rawFraction = (value.location.x - thumbRadius) / usableWidth
+                                let snapped = snapNoisePosition(Double(rawFraction) * 100.0)
+                                localNoisePos = snapped
+                                onChange(100 - Int(snapped), false)
+                            }
+                            .onEnded { value in
+                                let rawFraction = (value.location.x - thumbRadius) / usableWidth
+                                let snapped = snapNoisePosition(Double(rawFraction) * 100.0)
+                                localNoisePos = nil
+                                onChange(100 - Int(snapped), true)
+                            }
+                    )
+                }
+                .frame(height: 20)
+
+                Button {
+                    localNoisePos = nil
+                    onChange(0, true)
+                } label: {
+                    Image(systemName: "speaker.wave.3.fill")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(displayedNoisePos >= 98 ? Color.primary : Color.secondary)
+                        .frame(width: 14, height: 14)
+                }
+                .buttonStyle(.plain)
+                .help("More Noise (lets in more ambient sound)")
+            }
+
+            // Clickable 3-preset labels matching Apple's Customize Adaptive Audio UI
+            HStack {
+                presetLabel("Less Noise", targetANC: 100, isActive: displayedNoisePos <= 2)
+                Spacer()
+                presetLabel("Default", targetANC: 50, isActive: (48...52).contains(Int(displayedNoisePos.rounded())))
+                Spacer()
+                presetLabel("More Noise", targetANC: 0, isActive: displayedNoisePos >= 98)
+            }
+        }
+    }
+
+    private func presetLabel(_ title: String, targetANC: Int, isActive: Bool) -> some View {
+        Button {
+            localNoisePos = nil
+            onChange(targetANC, true)
+        } label: {
+            Text(title)
+                .font(.system(size: 10, weight: isActive ? .semibold : .regular))
+                .foregroundStyle(isActive ? Color.primary : Color.secondary)
+        }
+        .buttonStyle(.plain)
     }
 }

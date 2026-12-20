@@ -168,10 +168,10 @@ public struct MainDashboardView: View {
                         if manager.aacpSessionPhase.isActive {
                             Divider()
 
-                            // Adaptive Audio Strength Slider (0% = More Noise, 100% = Less Noise)
+                            // Customize Adaptive Audio Slider (Less Noise [100] · Default [50] · More Noise [0])
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
-                                    Text("Adaptive Audio")
+                                    Text("Customize Adaptive Audio")
                                         .font(.system(size: 12, weight: .medium))
                                     Spacer()
                                     if manager.state.listeningMode != .adaptive && manager.state.canControlListeningMode {
@@ -180,30 +180,15 @@ public struct MainDashboardView: View {
                                         }
                                         .controlSize(.mini)
                                     }
-                                    Text("\(manager.state.adaptiveNoiseStrength)%")
-                                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(.secondary)
                                 }
 
-                                Slider(
-                                    value: Binding(
-                                        get: { Double(manager.state.adaptiveNoiseStrength) },
-                                        set: { manager.setAdaptiveNoiseStrength(Int($0.rounded())) }
-                                    ),
-                                    in: 0...100,
-                                    step: 1
+                                SequoiaAdaptiveSlider(
+                                    ancStrength: manager.state.adaptiveNoiseStrength,
+                                    showHeader: false,
+                                    onChange: { strength, immediate in
+                                        manager.setAdaptiveNoiseStrength(strength, immediate: immediate)
+                                    }
                                 )
-                                .controlSize(.small)
-
-                                HStack {
-                                    Text("More Noise")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    Text("Less Noise")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.secondary)
-                                }
                             }
 
                             Divider()

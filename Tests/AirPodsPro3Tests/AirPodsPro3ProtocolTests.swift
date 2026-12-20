@@ -91,11 +91,13 @@ struct AirPodsPro3ProtocolRunner {
         check(!combinedPath.isEmpty && combinedPath.boundingRect.width > 50, "Expected non-empty AirPodsPro3 vector path")
         check(!casePath.isEmpty && casePath.boundingRect.width > 50, "Expected non-empty AirPodsPro3CaseFill vector path")
 
-        // 5. Test Inverted 0x2E AutoANCStrength Wire Encoding (UI 100% Quietest -> Wire 0; UI 0% More Sound -> Wire 100)
-        let quietestPkt = AACPPacketBuilder.setAdaptiveANCStrength(100)
-        let loudestPkt = AACPPacketBuilder.setAdaptiveANCStrength(0)
-        check(quietestPkt[6] == 0x2E && quietestPkt[7] == 0, "UI 100% Adaptive must encode wire byte 0 (quietest)")
-        check(loudestPkt[6] == 0x2E && loudestPkt[7] == 100, "UI 0% Adaptive must encode wire byte 100 (most ambient sound)")
+        // 5. Test 0x2E AutoANCStrength Direct Wire Encoding (100 = Less Noise / Max ANC, 50 = Default, 0 = More Noise)
+        let lessNoisePkt = AACPPacketBuilder.setAdaptiveANCStrength(100)
+        let defaultPkt = AACPPacketBuilder.setAdaptiveANCStrength(50)
+        let moreNoisePkt = AACPPacketBuilder.setAdaptiveANCStrength(0)
+        check(lessNoisePkt[6] == 0x2E && lessNoisePkt[7] == 100, "100 (Less Noise / Max ANC) must encode wire byte 100 (0x64)")
+        check(defaultPkt[6] == 0x2E && defaultPkt[7] == 50, "50 (Default) must encode wire byte 50 (0x32)")
+        check(moreNoisePkt[6] == 0x2E && moreNoisePkt[7] == 0, "0 (More Noise / Min ANC) must encode wire byte 0 (0x00)")
 
         // 6. Test AirPods Pro 3 U2 Case (`0x2029`) Closed-Lid `subType 0x06` Beacon (`4C 00 07 11 06 29 20 09 C0 CC FF ...`)
         let closedCasePkt = Data([
@@ -306,7 +308,7 @@ struct AirPodsPro3ProtocolRunner {
         check(AACPSessionPhase.rejected("ignored").isActive == false && AACPSessionPhase.rejected("ignored").isInFlight == false, "Rejected phase flags")
         let adaptive75Frame = AACPPacketBuilder.setAdaptiveANCStrength(75)
         if case .controlCommandUpdate(let id, let vals)? = AACPPacketParser.parse(adaptive75Frame) {
-            check(id == .autoANCStrength && vals.first == 25, "75% UI Adaptive must encode/parse as wire byte 25 (100 - 75)")
+            check(id == .autoANCStrength && vals.first == 75, "75 Auto-ANC strength must encode/parse directly as wire byte 75")
         } else {
             check(false, "Failed to parse 0x2E Adaptive Audio frame")
         }

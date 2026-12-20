@@ -66,6 +66,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     private var lastWidgetReloadSignature: String = ""
     private var hasReceivedLiveL2CAPBattery: Bool = false
     private var lastBLELidClosedTime: Date = .distantPast
+    private var pendingAdaptiveSendWorkItem: DispatchWorkItem?
     private var pendingAdaptivePersistWorkItem: DispatchWorkItem?
     private var blePeekCentral: CBCentralManager?
     private var lastBLEPeekTime: Date = .distantPast
@@ -700,23 +701,37 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         persistAndReloadWidgets()
     }
 
-    public func setAdaptiveNoiseStrength(_ strength: Int) {
+    public func setAdaptiveNoiseStrength(_ strength: Int, immediate: Bool = false) {
         guard aacpSessionPhase.isActive else { return }
         let clamped = max(0, min(100, strength))
-        guard clamped != state.adaptiveNoiseStrength else { return }
+        if clamped == state.adaptiveNoiseStrength && !immediate { return }
         lastUserModeChangeTime = Date()
         state.adaptiveNoiseStrength = clamped
-        sendAACPFrame(
-            AACPPacketBuilder.setAdaptiveANCStrength(clamped),
-            summary: "Adaptive Noise Strength → \(clamped)%"
-        )
+
+        pendingAdaptiveSendWorkItem?.cancel()
+        let sendNow: () -> Void = { [weak self] in
+            guard let self, self.aacpSessionPhase.isActive else { return }
+            self.sendAACPFrame(
+                AACPPacketBuilder.setAdaptiveANCStrength(clamped),
+                summary: "Adaptive ANC Strength → \(clamped) (\(clamped >= 98 ? "Less Noise" : clamped <= 2 ? "More Noise" : clamped == 50 ? "Default" : "\(clamped)%"))"
+            )
+        }
+
+        if immediate {
+            sendNow()
+        } else {
+            let work = DispatchWorkItem(block: sendNow)
+            pendingAdaptiveSendWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11, execute: work)
+        }
+
         // Debounce disk persistence while dragging the slider so 0x2E stays fluid at 60fps.
         pendingAdaptivePersistWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
+        let persistWork = DispatchWorkItem { [weak self] in
             self?.persistAndReloadWidgets()
         }
-        pendingAdaptivePersistWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: workItem)
+        pendingAdaptivePersistWorkItem = persistWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: persistWork)
     }
 
     public func setConversationalAwareness(_ enabled: Bool) {
@@ -774,6 +789,8 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     /// `reconnect: true` closes our L2CAP channel and resets Classic Bluetooth (waiting for true ACL
     /// release before reconnecting) so macOS `bluetoothd` restores native Handoff & Control Center cleanly.
     public func endAdvancedSession(reconnect: Bool, resetLink: Bool = true) {
+        pendingAdaptiveSendWorkItem?.cancel()
+        pendingAdaptiveSendWorkItem = nil
         let needsHRMFlush = state.heartRateMonitoringEnabled
         if needsHRMFlush {
             stopHeartRateSession()
@@ -988,7 +1005,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                 }
             case .autoANCStrength:
                 if Date().timeIntervalSince(lastUserModeChangeTime) >= 1.5 && first <= 100 {
-                    state.adaptiveNoiseStrength = max(0, min(100, 100 - Int(first)))
+                    state.adaptiveNoiseStrength = Int(first)
                 }
             case .conversationDetectConfig:
                 state.conversationalAwarenessEnabled = (first == 0x01)

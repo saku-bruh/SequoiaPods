@@ -104,10 +104,11 @@ public struct AACPPacketBuilder: Sendable {
 
     public static func setAdaptiveANCStrength(_ strength: Int) -> Data {
         // In AACP 0x2E (AUTO_ANC_STRENGTH):
-        // Wire 100 = More Ambient Sound (UI 0%); Wire 0 = Maximum Noise Reduction / Quietest (UI 100%)
-        let clampedUI = max(0, min(100, strength))
-        let wireValue = UInt8(100 - clampedUI)
-        return controlCommand(.autoANCStrength, d0: wireValue)
+        // Wire 100 (0x64) = Maximum Auto-ANC ("Less Noise" — left end of Apple's slider)
+        // Wire  50 (0x32) = Default balanced Adaptive Audio (center notch)
+        // Wire   0 (0x00) = Minimum Auto-ANC ("More Noise" — right end of Apple's slider)
+        let clamped = max(0, min(100, strength))
+        return controlCommand(.autoANCStrength, d0: UInt8(clamped))
     }
 
     public static func setConversationalAwareness(enabled: Bool) -> Data {
