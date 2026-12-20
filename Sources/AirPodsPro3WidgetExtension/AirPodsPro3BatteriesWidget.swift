@@ -18,9 +18,9 @@ public struct AirPodsPro3BatteryTimelineProvider: TimelineProvider {
     public init() {}
 
     private func readFreshState() -> AirPodsPro3State {
-        var state = SharedBatteryStore.shared.loadState()
-        SharedBatteryStore.applyLiveIOKitPowerSources(to: &state, includeAccessories: true)
-        return state
+        // loadState(persistLastKnown: false) already overlays live IOKit power sources without
+        // attempting file writes from the read-only WidgetKit sandbox.
+        SharedBatteryStore.shared.loadState(persistLastKnown: false)
     }
 
     public func placeholder(in context: Context) -> AirPodsPro3BatteryTimelineEntry {
@@ -49,9 +49,14 @@ public struct AirPodsPro3BatteryTimelineProvider: TimelineProvider {
 public struct AirPodsPro3WidgetEntryView: View {
     public var entry: AirPodsPro3BatteryTimelineProvider.Entry
     @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var systemColorScheme
 
     public init(entry: AirPodsPro3BatteryTimelineProvider.Entry) {
         self.entry = entry
+    }
+
+    private var isAMOLED: Bool {
+        entry.state.effectiveWidgetBackgroundStyle == .amoledBlack
     }
 
     public var body: some View {
@@ -67,7 +72,14 @@ public struct AirPodsPro3WidgetEntryView: View {
                 SequoiaBatteriesSmallWidgetView(state: entry.state)
             }
         }
-        .containerBackground(.fill.tertiary, for: .widget)
+        .environment(\.colorScheme, isAMOLED ? .dark : systemColorScheme)
+        .containerBackground(for: .widget) {
+            if isAMOLED {
+                Color.black
+            } else {
+                Rectangle().fill(.fill.tertiary)
+            }
+        }
     }
 }
 

@@ -6,6 +6,7 @@ import WidgetKit
 public struct MainDashboardView: View {
     @ObservedObject var manager: AirPodsPro3BluetoothManager
     @ObservedObject private var systemManager = SystemPermissionsAndLoginManager.shared
+    @ObservedObject private var accentObserver = SequoiaAccentColorObserver.shared
     @AppStorage("sequoiapods_show_dock_icon") private var showDockIcon: Bool = false
 
     public init(manager: AirPodsPro3BluetoothManager) {
@@ -33,18 +34,22 @@ public struct MainDashboardView: View {
                             .foregroundStyle(.secondary)
 
                         HStack(spacing: 8) {
-                            batteryPill(
-                                label: "L",
-                                pct: manager.state.leftBattery,
-                                isCharging: manager.state.isLeftCharging,
-                                isPaused80: manager.state.isLeftPausedAt80
-                            )
-                            batteryPill(
-                                label: "R",
-                                pct: manager.state.rightBattery,
-                                isCharging: manager.state.isRightCharging,
-                                isPaused80: manager.state.isRightPausedAt80
-                            )
+                            if manager.state.leftBattery >= 0 {
+                                batteryPill(
+                                    label: "L",
+                                    pct: manager.state.leftBattery,
+                                    isCharging: manager.state.isLeftCharging,
+                                    isPaused80: manager.state.isLeftPausedAt80
+                                )
+                            }
+                            if manager.state.rightBattery >= 0 {
+                                batteryPill(
+                                    label: "R",
+                                    pct: manager.state.rightBattery,
+                                    isCharging: manager.state.isRightCharging,
+                                    isPaused80: manager.state.isRightPausedAt80
+                                )
+                            }
                             if manager.state.caseBattery >= 0 {
                                 batteryPill(
                                     label: "Case",
@@ -68,6 +73,7 @@ public struct MainDashboardView: View {
                         SequoiaListeningModeButtons(
                             listeningMode: manager.state.listeningMode,
                             allowOffMode: manager.state.allowOffListeningMode,
+                            isEnabled: manager.state.canControlListeningMode,
                             onSelectMode: { mode in manager.setListeningMode(mode) }
                         )
 
@@ -160,35 +166,31 @@ public struct MainDashboardView: View {
                                 }
                             )
                         )
-
-                        Divider()
-
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Full Disk Access")
-                                    .font(.system(size: 12))
-                                Text("Prevents cross-app container permission prompts")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if systemManager.isFullDiskAccessGranted {
-                                Label("Granted", systemImage: "checkmark.circle.fill")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(Color(nsColor: .systemGreen))
-                            } else {
-                                Button("Grant Access…") {
-                                    systemManager.presentFullDiskAccessAlert()
-                                }
-                                .controlSize(.small)
-                            }
-                        }
                     }
                 }
 
                 // Desktop & Notification Center Widget Section
                 compactSection("Batteries Widget") {
                     VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Widget Background")
+                                .font(.system(size: 12))
+                            Spacer()
+                            Picker("", selection: Binding(
+                                get: { manager.state.effectiveWidgetBackgroundStyle },
+                                set: { manager.setWidgetBackgroundStyle($0) }
+                            )) {
+                                ForEach(WidgetBackgroundStyle.allCases, id: \.self) { style in
+                                    Text(style.rawValue).tag(style)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 230)
+                        }
+
+                        Divider()
+
                         HStack {
                             Text("Earbud Ring Grouping")
                                 .font(.system(size: 12))
@@ -296,10 +298,10 @@ public struct MainDashboardView: View {
             Text(label)
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(.secondary)
-            if isCharging {
+            if isCharging && !isPaused80 && pct < 100 {
                 Image(systemName: "bolt.fill")
                     .font(.system(size: 9))
-                    .foregroundStyle(Color(nsColor: .systemGreen))
+                    .foregroundStyle(accentObserver.accent.normalBatteryColor)
             } else if isPaused80 {
                 Image(systemName: "powerplug.fill")
                     .font(.system(size: 9))
@@ -307,6 +309,11 @@ public struct MainDashboardView: View {
             }
             Text("\(max(0, pct))%")
                 .font(.system(size: 11, weight: .semibold))
+            if isPaused80 {
+                Text("Optimized")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 2.5)

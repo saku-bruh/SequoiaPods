@@ -12,9 +12,6 @@ struct SequoiaPodsApp: App {
         DispatchQueue.main.async {
             NSApp?.setActivationPolicy(showInDock ? .regular : .accessory)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            SystemPermissionsAndLoginManager.shared.promptForFullDiskAccessOnLaunchIfNeeded()
-        }
     }
 
     @MainActor
@@ -48,8 +45,8 @@ struct SequoiaPodsApp: App {
         } label: {
             HStack(spacing: 4) {
                 Image(nsImage: Self.cachedMenuBarImage)
-                if btManager.state.isConnected {
-                    Text("\(activeEarbudBattery)%")
+                if btManager.state.isConnected, let pct = activeEarbudBattery {
+                    Text("\(pct)%")
                         .font(.system(size: 11, weight: .semibold))
                 }
             }
@@ -62,13 +59,14 @@ struct SequoiaPodsApp: App {
         .windowResizability(.contentSize)
     }
 
-    private var activeEarbudBattery: Int {
+    private var activeEarbudBattery: Int? {
         if btManager.state.isLeftInEar && !btManager.state.isRightInEar && btManager.state.leftBattery >= 0 {
             return btManager.state.leftBattery
         }
         if btManager.state.isRightInEar && !btManager.state.isLeftInEar && btManager.state.rightBattery >= 0 {
             return btManager.state.rightBattery
         }
-        return max(0, btManager.state.combinedBudsBattery)
+        let combined = btManager.state.combinedBudsBattery
+        return combined >= 0 ? combined : nil
     }
 }

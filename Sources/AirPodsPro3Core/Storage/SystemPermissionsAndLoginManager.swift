@@ -8,10 +8,8 @@ public final class SystemPermissionsAndLoginManager: ObservableObject {
     public static let shared = SystemPermissionsAndLoginManager()
 
     @Published public var isOpenAtLoginEnabled: Bool = false
-    @Published public var isFullDiskAccessGranted: Bool = false
 
     private static let launchAgentLabel = "com.saku.AirPodsPro3Sequoia"
-    private static let fdaPromptDismissedKey = "sequoiapods_fda_prompt_shown_v1"
 
     private var realUserHomeDirectory: String {
         if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
@@ -33,7 +31,6 @@ public final class SystemPermissionsAndLoginManager: ObservableObject {
 
     public func refreshStatus() {
         isOpenAtLoginEnabled = checkOpenAtLoginStatus()
-        isFullDiskAccessGranted = Self.checkFullDiskAccess()
     }
 
     // MARK: - Open at Login (`SMAppService.mainApp` + LaunchAgent Plist Fallback)
@@ -47,8 +44,14 @@ public final class SystemPermissionsAndLoginManager: ObservableObject {
 
     public func setOpenAtLogin(_ enabled: Bool) {
         if enabled {
-            try? SMAppService.mainApp.register()
-            writeLaunchAgentPlist()
+            do {
+                try SMAppService.mainApp.register()
+                // Remove any legacy LaunchAgent plist so macOS never spawns two instances at login.
+                try? FileManager.default.removeItem(at: launchAgentPlistURL)
+            } catch {
+                // Ad-hoc signed builds may fail SMAppService registration; fall back to LaunchAgent.
+                writeLaunchAgentPlist()
+            }
         } else {
             try? SMAppService.mainApp.unregister()
             try? FileManager.default.removeItem(at: launchAgentPlistURL)
@@ -79,43 +82,6 @@ public final class SystemPermissionsAndLoginManager: ObservableObject {
             options: 0
         ) {
             try? data.write(to: launchAgentPlistURL, options: .atomic)
-        }
-    }
-
-    // MARK: - Full Disk Access Check & Prompt
-
-    /// Checks whether Full Disk Access (`kTCCServiceSystemPolicyAllFiles`) is granted
-    /// without triggering any cross-app container TCC popups.
-    nonisolated public static func checkFullDiskAccess() -> Bool {
-        return FileManager.default.isReadableFile(atPath: "/Library/Application Support/com.apple.TCC/TCC.db")
-    }
-
-    public func promptForFullDiskAccessOnLaunchIfNeeded() {
-        refreshStatus()
-        guard !isFullDiskAccessGranted else { return }
-        guard !UserDefaults.standard.bool(forKey: Self.fdaPromptDismissedKey) else { return }
-        UserDefaults.standard.set(true, forKey: Self.fdaPromptDismissedKey)
-        presentFullDiskAccessAlert()
-    }
-
-    public func presentFullDiskAccessAlert() {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Grant Full Disk Access to SequoiaPods"
-        alert.informativeText = "Granting Full Disk Access prevents macOS Sequoia from repeatedly asking for permission to access container data across apps and widgets.\n\nClick \"Open System Settings\", then enable SequoiaPods under Privacy & Security → Full Disk Access."
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "Open System Settings")
-        alert.addButton(withTitle: "Later")
-
-        let response = alert.runModal()
-        if response == .alertFirstButtonReturn {
-            openFullDiskAccessSettings()
-        }
-    }
-
-    public func openFullDiskAccessSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-            NSWorkspace.shared.open(url)
         }
     }
 }

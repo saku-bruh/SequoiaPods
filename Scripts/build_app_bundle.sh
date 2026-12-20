@@ -67,9 +67,12 @@ codesign --force --sign - \
 codesign --force --sign - "$APP_BUNDLE"
 
 echo "==> Installing to /Applications/SequoiaPods.app and registering WidgetKit extension..."
+pkill -TERM -f "AirPodsPro3Sequoia" || true
+pkill -TERM -f "AirPodsPro3WidgetExtension" || true
+sleep 0.5
 pkill -9 -f "AirPodsPro3Sequoia" || true
 pkill -9 -f "AirPodsPro3WidgetExtension" || true
-sleep 1.0
+sleep 0.5
 rm -rf "/Applications/SequoiaPods.app"
 cp -R "$APP_BUNDLE" "/Applications/SequoiaPods.app"
 

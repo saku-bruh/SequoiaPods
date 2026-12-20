@@ -59,7 +59,28 @@ public final class AirPodsHardwareSwitchController {
 
     // MARK: - Device & Peer Resolution
 
+    /// Returns `true` only if `device` is a genuine Apple AirPods Pro 3 (`0x2027`, `0x2028`, `0x2029`).
+    public static func isAirPodsPro3Device(_ device: IOBluetoothDevice) -> Bool {
+        guard device.responds(to: NSSelectorFromString("classicPeer")),
+              let peer = device.value(forKey: "classicPeer") as? NSObject else {
+            return false
+        }
+        return isAirPodsPro3Peer(peer)
+    }
+
+    public static func isAirPodsPro3Peer(_ peer: NSObject) -> Bool {
+        guard let pid = peer.value(forKey: "productID") as? UInt16,
+              AirPodsPro3Hardware.isAirPodsPro3(productID: pid) else {
+            return false
+        }
+        if let vid = peer.value(forKey: "vendorID") as? UInt16, vid > 0 {
+            return vid == AirPodsPro3Hardware.appleVendorID
+        }
+        return true
+    }
+
     public func bindDevice(_ device: IOBluetoothDevice) {
+        guard Self.isAirPodsPro3Device(device) else { return }
         self.cachedDevice = device
         if let addr = device.addressString, !addr.isEmpty {
             self.cachedAddress = addr
@@ -68,34 +89,47 @@ public final class AirPodsHardwareSwitchController {
 
     public func device(forAddress address: String) -> IOBluetoothDevice? {
         let normalized = address.replacingOccurrences(of: "-", with: ":")
-        if let existing = cachedDevice {
-            if normalized.isEmpty || (existing.addressString ?? "").replacingOccurrences(of: "-", with: ":").caseInsensitiveCompare(normalized) == .orderedSame {
+        if let existing = cachedDevice, Self.isAirPodsPro3Device(existing) {
+            if normalized.isEmpty
+                || (existing.addressString ?? "").replacingOccurrences(of: "-", with: ":").caseInsensitiveCompare(normalized) == .orderedSame {
                 return existing
             }
         }
-        let paired = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
-        if let match = paired.first(where: {
-            ($0.addressString ?? "").replacingOccurrences(of: "-", with: ":").caseInsensitiveCompare(normalized) == .orderedSame
-                || ($0.name ?? "").contains("AirPods Pro³")
-        }) {
-            self.cachedDevice = match
-            self.cachedAddress = match.addressString ?? normalized
-            return match
+        let pairedAPP3 = ((IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? [])
+            .filter { Self.isAirPodsPro3Device($0) }
+
+        if !normalized.isEmpty,
+           let exactMatch = pairedAPP3.first(where: {
+               ($0.addressString ?? "").replacingOccurrences(of: "-", with: ":").caseInsensitiveCompare(normalized) == .orderedSame
+           }) {
+            self.cachedDevice = exactMatch
+            self.cachedAddress = exactMatch.addressString ?? normalized
+            return exactMatch
         }
-        guard !normalized.isEmpty, let dev = IOBluetoothDevice(addressString: normalized) else {
-            return cachedDevice
+
+        if let connectedMatch = pairedAPP3.first(where: { $0.isConnected() }) {
+            self.cachedDevice = connectedMatch
+            self.cachedAddress = connectedMatch.addressString ?? normalized
+            return connectedMatch
         }
-        self.cachedDevice = dev
-        self.cachedAddress = normalized
-        return dev
+
+        if let anyAPP3 = pairedAPP3.first {
+            self.cachedDevice = anyAPP3
+            self.cachedAddress = anyAPP3.addressString ?? normalized
+            return anyAPP3
+        }
+
+        return nil
     }
 
     public func classicPeer(forAddress address: String) -> NSObject? {
         guard let dev = device(forAddress: address),
-              dev.responds(to: NSSelectorFromString("classicPeer")) else {
+              dev.responds(to: NSSelectorFromString("classicPeer")),
+              let peer = dev.value(forKey: "classicPeer") as? NSObject,
+              Self.isAirPodsPro3Peer(peer) else {
             return nil
         }
-        return dev.value(forKey: "classicPeer") as? NSObject
+        return peer
     }
 
     // MARK: - Persistent L2CAP PSM 0x1001 (`CBL2CAPChannel`) Socket
@@ -432,7 +466,8 @@ public final class AirPodsHardwareSwitchController {
         _ mode: ListeningMode,
         macAddress: String,
         onlyOneBudInEar: Bool,
-        oneBudANCEnabled: inout Bool
+        oneBudANCEnabled: inout Bool,
+        allowOffListeningMode: Bool = true
     ) {
         if onlyOneBudInEar && (mode == .anc || mode == .adaptive) && !oneBudANCEnabled {
             oneBudANCEnabled = true
@@ -440,7 +475,8 @@ public final class AirPodsHardwareSwitchController {
             invokeUInt8Setter("setOneBudANCMode:", value: 1, macAddress: macAddress)
         }
 
-        invokeUInt32Setter("setListeningModeConfigs:", value: 15, macAddress: macAddress)
+        let desiredMask: UInt32 = (allowOffListeningMode || mode == .off) ? 15 : 14
+        invokeUInt32Setter("setListeningModeConfigs:", value: desiredMask, macAddress: macAddress)
 
         // Enqueue 0x0D packet in our paced L2CAP queue AND notify CBClassicPeer
         _ = writeRawAACP(AACPPacketBuilder.setListeningMode(mode), macAddress: macAddress)
@@ -519,9 +555,9 @@ public final class AirPodsHardwareSwitchController {
             let name = (deviceStringProperty(deviceID: id, selector: kAudioObjectPropertyName) ?? "").lowercased()
 
             let matchesAddr = (!cleanColonAddr.isEmpty && (uid.contains(cleanColonAddr) || uid.contains(cleanDashAddr)))
-            let matchesName = (!cleanName.isEmpty && name.contains(cleanName)) || name.contains("airpods")
+            let matchesExactName = cleanColonAddr.isEmpty && !cleanName.isEmpty && name == cleanName
 
-            if matchesAddr || matchesName {
+            if matchesAddr || matchesExactName {
                 var targetID = id
                 let idSize = UInt32(MemoryLayout<AudioDeviceID>.size)
 

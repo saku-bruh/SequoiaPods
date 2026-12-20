@@ -30,8 +30,8 @@ struct AirPodsPro3ProtocolRunner {
             0x97, 0xA4, 0xF7, 0x00, 0x00, 0x00, 0x06, 0x1C, 0x93, 0xAF, 0x77, 0xA1
         ])
 
-        let p1 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: pktLeftPrimary, encKey: nil)!
-        let p2 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: pktLeftPrimaryAlt, encKey: nil)!
+        let p1 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: pktLeftPrimary, encKey: nil, isAlreadyDecrypted: true)!
+        let p2 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: pktLeftPrimaryAlt, encKey: nil, isAlreadyDecrypted: true)!
 
         check(p1.isLeftPrimaryBud == true && p2.isLeftPrimaryBud == true, "Both alternating BLE packets must agree Left is Primary")
         check(p1.isLeftInEar == true && p1.isRightInEar == false, "Packet 1 must report Left in ear, Right out")
@@ -52,8 +52,8 @@ struct AirPodsPro3ProtocolRunner {
             0x97, 0xA4, 0xF7, 0x00, 0x00, 0x00, 0x16, 0x1C, 0x06, 0xD8, 0x9E, 0x33
         ])
 
-        let r1 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: pktRightPrimary, encKey: nil)!
-        let r2 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: pktRightPrimaryAlt, encKey: nil)!
+        let r1 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: pktRightPrimary, encKey: nil, isAlreadyDecrypted: true)!
+        let r2 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: pktRightPrimaryAlt, encKey: nil, isAlreadyDecrypted: true)!
 
         check(r1.isLeftPrimaryBud == false && r2.isLeftPrimaryBud == false, "Both alternating BLE packets must agree Right is Primary")
         check(r1.isLeftInEar == false && r1.isRightInEar == true, "Right-primary packet 1 must report Right in ear, Left out")
@@ -65,6 +65,7 @@ struct AirPodsPro3ProtocolRunner {
 
         // 3. Test One-Bud-In-Case + One-Bud-In-Ear Automatic Split Widget Ring Logic
         let state = AirPodsPro3State(
+            isConnected: true,
             leftBattery: 91,
             rightBattery: 100,
             caseBattery: 68,
@@ -104,23 +105,189 @@ struct AirPodsPro3ProtocolRunner {
             0xFF, // Right not in case
             0x5B, 0x02, 0x00, 0x00, 0x00, 0x00, 0xEA, 0x1A, 0x0A, 0x00
         ])
-        let c1 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: closedCasePkt, encKey: nil)!
+        let c1 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: closedCasePkt, encKey: nil, isAlreadyDecrypted: true)!
         check(c1.modelID == 0x2029 && c1.isCaseOnlyBeacon == true, "Expected 0x2029 closed-lid U2 case beacon")
         check(c1.caseBattery == 64 && c1.isCaseCharging == true, "Expected Case 64% charging")
-        check(c1.leftBattery == 76 && c1.isLeftCharging == true, "Expected Left bud in case 76% charging")
-        check(c1.rightBattery == -1 && c1.isLidOpen == false, "Expected Right bud absent (-1) and lid closed")
+        check(c1.leftBattery == 76 && c1.isLeftCharging == true && c1.isLeftInCase == true, "Expected Left bud in case 76% charging")
+        check(c1.rightBattery == -1 && c1.isRightInCase == false && c1.isLidOpen == false, "Expected Right bud absent (-1) and lid closed")
 
-        // 7. Test 100% Full Charge (`04 44 E4 E4 64` & `0x2029` `0E E4 E4 E4`) Does NOT Report as Charging
+        // 6b. Verify `asFl` bit 3 (`0x08`) accurately distinguishes LidClosed (`0x08`/`0x0F`) vs LidOpen (`0x00`)
+        let closedLidZeroCounterPkt = Data([
+            0x4C, 0x00, 0x07, 0x11, 0x06, 0x29, 0x20, 0x08,
+            0x46, 0xE4, 0xE4, 0x5B, 0x02, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x51, 0x0B, 0x00
+        ])
+        let cClosed = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: closedLidZeroCounterPkt, encKey: nil, isAlreadyDecrypted: true)!
+        check(cClosed.isLidOpen == false && cClosed.caseBattery == 70 && cClosed.leftBattery == 100 && cClosed.rightBattery == 100, "flags=0x08 must decode LidClosed with L=100 R=100 C=70")
+        check(cClosed.isLeftCharging == false && cClosed.isRightCharging == false && cClosed.isLeftInCase == true && cClosed.isRightInCase == true, "100% buds in closed case must stay inCase=true and charging=false")
+
+        let openLidCasePkt = Data([
+            0x4C, 0x00, 0x07, 0x11, 0x06, 0x29, 0x20, 0x00,
+            0x46, 0xE4, 0xE4, 0x5B, 0x02, 0x00, 0x00, 0x00, 0x00, 0x2E, 0xEA, 0x0A, 0x00
+        ])
+        let cOpen = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: openLidCasePkt, encKey: nil, isAlreadyDecrypted: true)!
+        check(cOpen.isLidOpen == true, "flags=0x00 must decode LidOpen")
+
+        // 7. Test 100% Full Charge (`04 44 E4 E4 64`) Does NOT Report as Charging or PausedAt80
         let fullBudsInCasePkt = Data([
             0x4C, 0x00, 0x07, 0x19, 0x01, 0x27, 0x20, 0x34,
             0xAA, 0xBA, 0x3B, 0x00, 0x04, 0x44,
             0xE4, 0xE4, 0x64,
             0x97, 0xA4, 0xF7, 0xB0, 0x31, 0x96, 0x06, 0x12, 0x77, 0xD0, 0x9A, 0x66
         ])
-        let f1 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: fullBudsInCasePkt, encKey: nil)!
+        let f1 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: fullBudsInCasePkt, encKey: nil, isAlreadyDecrypted: true)!
         check(f1.leftBattery == 100 && f1.rightBattery == 100 && f1.caseBattery == 100, "Expected 100% on L, R, and Case")
         check(f1.isLeftCharging == false && f1.isRightCharging == false && f1.isCaseCharging == false, "100% full buds/case must not show as charging")
+        check(f1.isLeftPausedAt80 == false && f1.isRightPausedAt80 == false && f1.isCasePausedAt80 == false, "100% full buds/case must not show as paused at 80%")
 
-        print("ALL \(passed) SEQUOIAPODS TELEMETRY, IN-EAR & WIDGET CHECKS PASSED.")
+        // 8. Test Raw Encrypted Over-the-Air `07 11 06` Ciphertext Packets Are Strictly REJECTED (Fixes 5-15% / 100% garbage bug!)
+        let realEncryptedCiphertext1 = Data([
+            0x4C, 0x00, 0x07, 0x11, 0x06, 0xD1, 0x94, 0xAF, 0x72, 0x7C, 0x8E,
+            0xBF, 0x02, 0xF5, 0xC5, 0x0A, 0xD3, 0x5D, 0x32, 0x22, 0xEC
+        ])
+        let realEncryptedCiphertext2 = Data([
+            0x4C, 0x00, 0x07, 0x11, 0x06, 0x19, 0x73, 0xC1, 0x88, 0x27, 0x3F,
+            0xF1, 0x2C, 0x03, 0xA2, 0x91, 0xFF, 0x45, 0x1F, 0x1E, 0xED
+        ])
+        check(BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: realEncryptedCiphertext1, encKey: nil, isAlreadyDecrypted: false) == nil, "Raw encrypted 07 11 06 ciphertext must be rejected")
+        check(BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: realEncryptedCiphertext2, encKey: nil, isAlreadyDecrypted: false) == nil, "Raw encrypted 07 11 06 ciphertext #2 must be rejected")
+        check(BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: realEncryptedCiphertext1, encKey: nil, isAlreadyDecrypted: true) == nil, "Ciphertext with invalid modelID must be rejected even if flagged decrypted")
+
+        // 8b. Test Raw Encrypted `07 19 01` Packet Never Parses Ciphertext Bytes as 1% Telemetry Even on Accidental `bytes[10] == (bytes[11] & 0x3F)` Collision
+        let encryptedProximityWithCollision = Data([
+            0x4C, 0x00, 0x07, 0x19, 0x01, 0x27, 0x20, 0x34,
+            0x88, 0xB7, 0x3B, 0x00, 0x05, 0x05, // bytes[10] == bytes[11] accidental ciphertext match
+            0x0B, 0x64, 0x09,                   // random ciphertext that would read 11%, 100%, 9%!
+            0x97, 0xA4, 0xF7, 0xB0, 0x31, 0x96, 0x06, 0x12, 0x77, 0xD0, 0x9A, 0x66
+        ])
+        let rawProx = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: encryptedProximityWithCollision, encKey: nil, isAlreadyDecrypted: false)!
+        check(rawProx.isHighPrecision == false && rawProx.leftBattery == 80 && rawProx.rightBattery == 80, "Raw over-the-air 07 19 01 must NOT parse unauthenticated ciphertext bytes[11..14]")
+
+        // 9. Test Strict AirPods Pro 3 Product ID Filtering (Rejects AirPods 1/2/3/4, Pro 1/2, Max, clones)
+        check(AirPodsPro3Hardware.isAirPodsPro3(productID: 0x2027) == true, "0x2027 is AirPods Pro 3")
+        check(AirPodsPro3Hardware.isAirPodsPro3(productID: 0x2028) == true, "0x2028 is AirPods Pro 3")
+        check(AirPodsPro3Hardware.isAirPodsPro3(productID: 0x2029) == true, "0x2029 is AirPods Pro 3 U2 Case")
+        for nonAPP3: Int in [0x2002, 0x200E, 0x200F, 0x2014, 0x2024, 0x200A, 0x2019, -1, 0x10000] {
+            check(AirPodsPro3Hardware.isAirPodsPro3(productID: nonAPP3) == false, "Product ID \(nonAPP3) must NOT be treated as AirPods Pro 3")
+        }
+
+        // 9b. Test `parseAPP3AMfDPackets` ignores non-APP3 AirPods and encrypted 0x06 packets
+        let mixedLog = """
+        BLE Scanner Device Found: AMfD <4c 00 07 11 06 19 73 c1 88 27 3f f1 2c 03 a2 91 ff 45 1f 1e ed>, ppPI 0x7319
+        BLE Scanner Device Found: AMfD <4c 00 07 19 01 14 20 33 aa a6 10 00 05 05 64 e4 45 00 00 00 00 00 00 00 00 00 00 00 00>, ppPI 0x2014
+        BLE Scanner Device Found: AMfD <4c 00 07 11 06 29 20 08 46 d0 d0 5b 02 00 00 00 00 0c 51 0b 00>, ppPI 0x2029
+        """
+        let filteredPackets = AirPodsPro3BluetoothManager.parseAPP3AMfDPackets(fromLogChunk: mixedLog)
+        check(filteredPackets.count == 1, "parseAPP3AMfDPackets must keep ONLY the single genuine APP3 packet")
+
+        // 10. Test 80% Optimized Battery Charging Detection on BOTH `0x2029` (Closed Case) and `0x2027` (Open/Connected)
+        // Case A: Closed-lid `0x2029` with buds held at 80% and charging bit cleared (`0x50`) while case has 70% (`0x46`)
+        let optClosedCaseClearedBitPkt = Data([
+            0x4C, 0x00, 0x07, 0x11, 0x06, 0x29, 0x20, 0x08,
+            0x46, 0x50, 0x50, 0x5B, 0x02, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x51, 0x0B, 0x00
+        ])
+        let opt1 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: optClosedCaseClearedBitPkt, encKey: nil, isAlreadyDecrypted: true)!
+        check(opt1.leftBattery == 80 && opt1.rightBattery == 80, "Expected 80% on both buds")
+        check(opt1.isLeftPausedAt80 == true && opt1.isRightPausedAt80 == true, "Docked 80% buds with charging off in charged case must set isPausedAt80=true")
+        check(opt1.isLeftCharging == false && opt1.isRightCharging == false, "Paused-at-80% buds must not show active charging")
+
+        // Case B: Connected `0x2027` with `04 44` charge-hold bit (`0x40`) and buds docked at 80% (`0xD0`)
+        let optOpenCasePkt = Data([
+            0x4C, 0x00, 0x07, 0x19, 0x01, 0x27, 0x20, 0x34,
+            0x88, 0xB7, 0x3B, 0x00, 0x04, 0x44,
+            0xD0, 0xD0, 0x46,
+            0x97, 0xA4, 0xF7, 0xB0, 0x31, 0x96, 0x06, 0x12, 0x77, 0xD0, 0x9A, 0x66
+        ])
+        let opt2 = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: optOpenCasePkt, encKey: nil, isAlreadyDecrypted: true)!
+        check(opt2.leftBattery == 80 && opt2.rightBattery == 80 && opt2.caseBattery == 70, "Expected 80%/80%/70%")
+        check(opt2.isLeftPausedAt80 == true && opt2.isRightPausedAt80 == true, "04 44 hold flag at 80% must set isPausedAt80=true")
+        check(opt2.isLeftCharging == false && opt2.isRightCharging == false, "04 44 hold flag at 80% must clear isCharging")
+
+        // 11. Test macOS System Accent Color Mapping + Low Battery Color Switch (Including Red Scheme Contrast!)
+        check(SequoiaSystemAccent.fromPreferenceValue(nil) == .multicolor, "nil AppleAccentColor maps to Multicolor")
+        check(SequoiaSystemAccent.fromPreferenceValue(-1) == .graphite, "-1 maps to Graphite")
+        check(SequoiaSystemAccent.fromPreferenceValue(0) == .red, "0 maps to Red")
+        check(SequoiaSystemAccent.fromPreferenceValue(1) == .orange, "1 maps to Orange")
+        check(SequoiaSystemAccent.fromPreferenceValue(2) == .yellow, "2 maps to Yellow")
+        check(SequoiaSystemAccent.fromPreferenceValue(3) == .green, "3 maps to Green")
+        check(SequoiaSystemAccent.fromPreferenceValue(4) == .blue, "4 maps to Blue")
+        check(SequoiaSystemAccent.fromPreferenceValue(5) == .purple, "5 maps to Purple")
+        check(SequoiaSystemAccent.fromPreferenceValue(6) == .pink, "6 maps to Pink")
+
+        // Verify Multicolor keeps green normal + red low battery
+        check(SequoiaSystemAccent.multicolor.ringColor(percentage: 80, isCharging: false) == Color(nsColor: .systemGreen), "Multicolor normal must be green")
+        check(SequoiaSystemAccent.multicolor.ringColor(percentage: 15, isCharging: false) == Color(nsColor: .systemRed), "Multicolor low battery must be red")
+        check(SequoiaSystemAccent.multicolor.ringColor(percentage: 15, isCharging: true) == Color(nsColor: .systemGreen), "Multicolor low battery while charging must be green")
+
+        // Verify explicit non-red accent colors follow accent color normally and switch to red at <= 20%
+        check(SequoiaSystemAccent.blue.ringColor(percentage: 80, isCharging: false) == Color(nsColor: .systemBlue), "Blue normal must be blue")
+        check(SequoiaSystemAccent.blue.ringColor(percentage: 15, isCharging: false) == Color(nsColor: .systemRed), "Blue low battery must switch to red")
+        check(SequoiaSystemAccent.purple.ringColor(percentage: 80, isCharging: false) == Color(nsColor: .systemPurple), "Purple normal must be purple")
+        check(SequoiaSystemAccent.purple.ringColor(percentage: 20, isCharging: false) == Color(nsColor: .systemRed), "Purple at 20% must switch to red")
+        check(SequoiaSystemAccent.graphite.ringColor(percentage: 80, isCharging: false) == Color(nsColor: .systemGray), "Graphite normal must be gray")
+        check(SequoiaSystemAccent.graphite.ringColor(percentage: 10, isCharging: false) == Color(nsColor: .systemRed), "Graphite low battery must switch to red")
+
+        // Verify Red accent scheme stays red normally and switches to distinct high-contrast Low Power amber-yellow on low battery
+        check(SequoiaSystemAccent.red.ringColor(percentage: 80, isCharging: false) == Color(nsColor: .systemRed), "Red normal must be red")
+        check(SequoiaSystemAccent.red.ringColor(percentage: 15, isCharging: false) == Color(nsColor: .systemYellow), "Red low battery must switch to high-contrast systemYellow")
+        check(SequoiaSystemAccent.red.ringColor(percentage: 15, isCharging: true) == Color(nsColor: .systemRed), "Red low battery while charging must use normal red accent")
+
+        // 12. Test In-Case Placement Summary & Noise Control Locking Rules
+        let bothInOpenCase = AirPodsPro3State(
+            isConnected: true,
+            leftBattery: 100,
+            rightBattery: 100,
+            caseBattery: 69,
+            isLeftInEar: false,
+            isRightInEar: false,
+            isLeftInCase: true,
+            isRightInCase: true,
+            isCaseLidOpen: true,
+            isCaseBeaconActive: true
+        )
+        check(bothInOpenCase.areBothBudsInCase == true, "Both buds docked in open case must report areBothBudsInCase=true")
+        check(bothInOpenCase.canControlListeningMode == false, "Must NOT allow changing transparency/ANC while both buds are in case")
+        check(bothInOpenCase.placementSummary == "In Case · Lid Open", "Open case with both buds inside must say 'In Case · Lid Open'")
+
+        let bothInClosedCase = AirPodsPro3State(
+            isConnected: false,
+            leftBattery: 100,
+            rightBattery: 100,
+            caseBattery: 69,
+            isLeftInEar: false,
+            isRightInEar: false,
+            isLeftInCase: true,
+            isRightInCase: true,
+            isCaseLidOpen: false,
+            isCaseBeaconActive: true
+        )
+        check(bothInClosedCase.canControlListeningMode == false, "Must NOT allow changing transparency/ANC while in closed case")
+        check(bothInClosedCase.placementSummary == "In Case", "Closed case with both buds inside must say 'In Case'")
+
+        let oneInEarCaseOpen = AirPodsPro3State(
+            isConnected: true,
+            leftBattery: 95,
+            rightBattery: 100,
+            caseBattery: 69,
+            isLeftInEar: true,
+            isRightInEar: false,
+            isLeftInCase: false,
+            isRightInCase: true,
+            isCaseLidOpen: true,
+            isCaseBeaconActive: true
+        )
+        check(oneInEarCaseOpen.areBothBudsInCase == false, "One bud in ear must report areBothBudsInCase=false")
+        check(oneInEarCaseOpen.canControlListeningMode == true, "Must ALLOW changing transparency/ANC when one bud is in ear and case is open")
+        check(oneInEarCaseOpen.placementSummary == "Left in Ear · Right in Case", "One bud in ear + one in case summary must match")
+
+        // 13. Test AMOLED Widget Background Style & Backwards-Compatible JSON Decoding
+        var amoledState = AirPodsPro3State()
+        check(amoledState.effectiveWidgetBackgroundStyle == .systemGray, "Default widget background must be Default Gray")
+        amoledState.widgetBackgroundStyle = .amoledBlack
+        check(amoledState.effectiveWidgetBackgroundStyle == .amoledBlack, "AMOLED widget background must resolve to .amoledBlack")
+        let encoded = try! JSONEncoder().encode(amoledState)
+        let decoded = try! JSONDecoder().decode(AirPodsPro3State.self, from: encoded)
+        check(decoded.effectiveWidgetBackgroundStyle == .amoledBlack, "AMOLED widget background must survive Codable round-trip")
+
+        print("ALL \(passed) SEQUOIAPODS TELEMETRY, IN-EAR, OPTIMIZED CHARGING & ACCENT COLOR CHECKS PASSED.")
     }
 }

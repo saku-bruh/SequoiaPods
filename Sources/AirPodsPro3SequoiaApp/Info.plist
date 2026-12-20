@@ -52,8 +52,6 @@
     <true/>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>SequoiaPods communicates with your AirPods Pro 3 to provide Noise Control, Adaptive Audio, ear detection, and 1% case and earbud battery telemetry.</string>
-    <key>NSMotionUsageDescription</key>
-    <string>SequoiaPods uses headphone motion sensors to detect Nod and Shake head gestures.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

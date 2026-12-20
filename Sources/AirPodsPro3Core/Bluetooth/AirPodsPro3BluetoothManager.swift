@@ -3,7 +3,6 @@ import AudioToolbox
 import Combine
 import CoreAudio
 @preconcurrency import CoreBluetooth
-import CoreMotion
 import Foundation
 import IOBluetooth
 import IOKit.ps
@@ -52,7 +51,6 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     // Bluetooth & Sensor Handles
     private var aacpChannel: IOBluetoothL2CAPChannel?
     private var connectNotification: IOBluetoothUserNotification?
-    private let motionManager = CMHeadphoneMotionManager()
     private var powerSourceRunLoopSource: CFRunLoopSource?
 
     // Protocol State Machines & Keys
@@ -67,12 +65,28 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     private var blePeekCentral: CBCentralManager?
     private var lastBLEPeekTime: Date = .distantPast
     private var logStreamProcess: Process?
+    private var logStreamPipe: Pipe?
+    private var didRefreshHardwareMetadata: Bool = false
+    private var accentObserverToken: NSObjectProtocol?
+    private var terminateObserverToken: NSObjectProtocol?
+
+    private typealias MRMediaRemoteSendCommandFunc = @convention(c) (UInt32, AnyObject?) -> Bool
+    private static let mediaRemoteSendCommand: MRMediaRemoteSendCommandFunc? = {
+        let path = "/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote"
+        guard let handle = dlopen(path, RTLD_LAZY),
+              let sym = dlsym(handle, "MRMediaRemoteSendCommand") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: MRMediaRemoteSendCommandFunc.self)
+    }()
 
     private override init() {
         var initialState = SharedBatteryStore.shared.loadState()
         // Always keep Heart Rate Monitoring OFF by default on launch so it never runs 24/7
         initialState.heartRateMonitoringEnabled = false
         initialState.latestHeartRate = nil
+        // Reset transient audio-ducking flag across launches
+        initialState.isConversationDuckingActive = false
         self.state = initialState
         super.init()
 
@@ -80,8 +94,48 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         self.irkKey = keys.irk
         self.encKey = keys.encKey
 
+        terminateObserverToken = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.stopBluetoothdLogStream()
+            }
+        }
+
+        accentObserverToken = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("AppleColorPreferencesChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // Force widget timelines to redraw with the new macOS Appearance Accent color.
+                SharedBatteryStore.shared.saveState(self.state, reloadWidget: true)
+            }
+        }
+
         startMonitoring()
         SharedBatteryStore.shared.saveState(self.state, reloadWidget: true)
+    }
+
+    deinit {
+        if let pipe = logStreamPipe {
+            pipe.fileHandleForReading.readabilityHandler = nil
+        }
+        if let proc = logStreamProcess, proc.isRunning {
+            proc.terminate()
+        }
+    }
+
+    private func stopBluetoothdLogStream() {
+        logStreamPipe?.fileHandleForReading.readabilityHandler = nil
+        logStreamPipe = nil
+        if let proc = logStreamProcess, proc.isRunning {
+            proc.terminate()
+        }
+        logStreamProcess = nil
     }
 
     // MARK: - Lifecycle & Fast Direct Connection (<1s)
@@ -128,37 +182,20 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     public func connectCachedDeviceDirectly() {
-        SharedBatteryStore.applyLiveIOKitPowerSources(to: &state)
+        let iokitConnected = SharedBatteryStore.applyLiveIOKitPowerSources(to: &state)
 
-        // Use cached MAC address directly without full inquiry scan
+        // Look up ONLY genuine AirPods Pro 3 (`0x2027` / `0x2028` / `0x2029`)
         if let dev = AirPodsHardwareSwitchController.shared.device(forAddress: state.macAddress),
-           dev.isConnected() {
+           AirPodsHardwareSwitchController.isAirPodsPro3Device(dev) {
             AirPodsHardwareSwitchController.shared.bindDevice(dev)
-            state.isConnected = true
             if let name = dev.name, !name.isEmpty {
                 state.deviceName = name
             }
             if let addr = dev.addressString, !addr.isEmpty {
                 state.macAddress = addr
             }
-            _ = AirPodsHardwareSwitchController.setAsDefaultCoreAudioOutputDevice(
-                macAddress: state.macAddress,
-                deviceName: state.deviceName
-            )
-            syncFromClassicPeer()
-            AirPodsHardwareSwitchController.shared.ensureAACPChannelOpen(
-                macAddress: state.macAddress,
-                keepHeartRateOff: !state.heartRateMonitoringEnabled
-            )
-            connectionStatusDescription = state.placementSummary
-        } else {
-            // One-time fallback to already-paired list if MAC address changed
-            let paired = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
-            if let dev = paired.first(where: { $0.isConnected() && ($0.name ?? "").localizedCaseInsensitiveContains("airpods") }) {
-                AirPodsHardwareSwitchController.shared.bindDevice(dev)
+            if dev.isConnected() || iokitConnected {
                 state.isConnected = true
-                if let name = dev.name, !name.isEmpty { state.deviceName = name }
-                if let addr = dev.addressString, !addr.isEmpty { state.macAddress = addr }
                 _ = AirPodsHardwareSwitchController.setAsDefaultCoreAudioOutputDevice(
                     macAddress: state.macAddress,
                     deviceName: state.deviceName
@@ -168,9 +205,21 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                     macAddress: state.macAddress,
                     keepHeartRateOff: !state.heartRateMonitoringEnabled
                 )
-                connectionStatusDescription = state.placementSummary
+            } else {
+                state.isConnected = false
+                state.isLeftInEar = false
+                state.isRightInEar = false
+            }
+        } else {
+            state.isConnected = iokitConnected
+            if !iokitConnected {
+                state.isLeftInEar = false
+                state.isRightInEar = false
             }
         }
+
+        refreshHardwareMetadataIfNeeded()
+        connectionStatusDescription = state.placementSummary
         persistAndReloadWidgets()
     }
 
@@ -180,15 +229,20 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         _ notification: IOBluetoothUserNotification?,
         device: IOBluetoothDevice?
     ) {
-        let addr = device?.addressString ?? ""
-        let name = device?.name ?? ""
-        guard name.localizedCaseInsensitiveContains("airpods") || !addr.isEmpty else { return }
+        guard let device else { return }
+        let addr = device.addressString ?? ""
+        let name = device.name ?? ""
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if !addr.isEmpty, let dev = AirPodsHardwareSwitchController.shared.device(forAddress: addr) {
-                AirPodsHardwareSwitchController.shared.bindDevice(dev)
-            }
+            // Strictly ignore non-AirPods Pro 3 devices (mice, keyboards, AirPods 1/2/3/4, Pro 1/2, Max, etc.)
+            guard AirPodsHardwareSwitchController.isAirPodsPro3Device(device) else { return }
+
+            AirPodsHardwareSwitchController.shared.bindDevice(device)
+            if !addr.isEmpty { self.state.macAddress = addr }
+            if !name.isEmpty { self.state.deviceName = name }
+            self.didRefreshHardwareMetadata = false
+            self.refreshHardwareMetadataIfNeeded()
             _ = AirPodsHardwareSwitchController.setAsDefaultCoreAudioOutputDevice(
                 macAddress: addr.isEmpty ? self.state.macAddress : addr,
                 deviceName: name.isEmpty ? self.state.deviceName : name
@@ -201,18 +255,42 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
     public func pollLiveHardwareState() {
         let before = state
-        SharedBatteryStore.applyLiveIOKitPowerSources(to: &state, includeAccessories: !hasReceivedLiveL2CAPBattery)
-        syncFromClassicPeer()
-        if AirPodsHardwareSwitchController.shared.hasActiveAACPSocket {
+        let iokitConnected = SharedBatteryStore.applyLiveIOKitPowerSources(
+            to: &state,
+            includeAccessories: !hasReceivedLiveL2CAPBattery
+        )
+        let hasAACP = AirPodsHardwareSwitchController.shared.hasActiveAACPSocket
+        let classicConnected: Bool = {
+            guard let dev = AirPodsHardwareSwitchController.shared.device(forAddress: state.macAddress),
+                  AirPodsHardwareSwitchController.isAirPodsPro3Device(dev) else {
+                return false
+            }
+            return dev.isConnected()
+        }()
+
+        if hasAACP {
             state.isConnected = true
-        } else if let dev = AirPodsHardwareSwitchController.shared.device(forAddress: state.macAddress), dev.isConnected() {
+        } else if classicConnected || iokitConnected {
             state.isConnected = true
-            AirPodsHardwareSwitchController.shared.ensureAACPChannelOpen(
-                macAddress: state.macAddress,
-                keepHeartRateOff: !state.heartRateMonitoringEnabled
-            )
+            if classicConnected {
+                AirPodsHardwareSwitchController.shared.ensureAACPChannelOpen(
+                    macAddress: state.macAddress,
+                    keepHeartRateOff: !state.heartRateMonitoringEnabled
+                )
+            }
         } else {
             hasReceivedLiveL2CAPBattery = false
+            state.isConnected = false
+            state.isLeftInEar = false
+            state.isRightInEar = false
+            state.isConversationDuckingActive = false
+            state.latestHeartRate = nil
+        }
+
+        if state.isConnected {
+            syncFromClassicPeer()
+        } else {
+            triggerOneShotBLECasePeekIfNeeded()
         }
         connectionStatusDescription = state.placementSummary
 
@@ -222,18 +300,22 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     private func syncFromClassicPeer() {
-        guard let peer = AirPodsHardwareSwitchController.shared.classicPeer(forAddress: state.macAddress) else {
+        guard let peer = AirPodsHardwareSwitchController.shared.classicPeer(forAddress: state.macAddress),
+              AirPodsHardwareSwitchController.isAirPodsPro3Peer(peer) else {
             return
         }
 
         if let name = peer.value(forKey: "name") as? String, !name.isEmpty {
             state.deviceName = name
         }
-        if let pid = peer.value(forKey: "productID") as? UInt16, pid > 0 {
+        if let pid = peer.value(forKey: "productID") as? UInt16, AirPodsPro3Hardware.isAirPodsPro3(productID: pid) {
             state.productID = pid
         }
+        if let serial = peer.value(forKey: "serialNumber") as? String, !serial.isEmpty {
+            state.serialNumber = serial
+        }
 
-        // Only fall back to CBClassicPeer battery if IOKit had no readings yet
+        // Only fall back to CBClassicPeer battery if IOKit had no readings yet (`0` on CBClassicPeer means unavailable)
         if !hasReceivedLiveL2CAPBattery && !AirPodsHardwareSwitchController.shared.hasActiveAACPSocket {
             if state.leftBattery < 0, let left = peer.value(forKey: "batteryPercentLeft") as? Int, (1...100).contains(left) {
                 state.leftBattery = left
@@ -285,26 +367,144 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         }
 
         // In-Ear / In-Case Placement from primaryInEarStatus & secondaryInEarStatus
+        // 0 = inEar, 1 = outOfEar, 2 = inCase, 3 = notDetected / unknown
         if let pStatus = peer.value(forKey: "primaryInEarStatus") as? UInt8,
-           let sStatus = peer.value(forKey: "secondaryInEarStatus") as? UInt8 {
+           let sStatus = peer.value(forKey: "secondaryInEarStatus") as? UInt8,
+           (pStatus <= 2 || sStatus <= 2) {
             if pStatus == 0 && sStatus == 0 {
+                // Both buds in ears
                 state.isLeftInEar = true
                 state.isRightInEar = true
                 state.isLeftInCase = false
                 state.isRightInCase = false
-            } else if pStatus != 0 && sStatus != 0 {
+                state.isLeftPausedAt80 = false
+                state.isRightPausedAt80 = false
+            } else if pStatus == 2 && sStatus == 2 {
+                // Both buds in case (lid open or closing)
                 state.isLeftInEar = false
                 state.isRightInEar = false
-            } else if state.isRightCharging || state.isRightInCase {
-                state.isLeftInEar = true
-                state.isLeftInCase = false
-                state.isRightInEar = false
-                state.isRightInCase = true
-            } else if state.isLeftCharging || state.isLeftInCase {
-                state.isRightInEar = true
-                state.isRightInCase = false
-                state.isLeftInEar = false
                 state.isLeftInCase = true
+                state.isRightInCase = true
+            } else if pStatus != 0 && sStatus != 0 {
+                // Neither bud in ear (at least one out-of-ear or in-case)
+                state.isLeftInEar = false
+                state.isRightInEar = false
+                if pStatus == 1 && sStatus == 1 {
+                    state.isLeftInCase = false
+                    state.isRightInCase = false
+                } else if pStatus == 2 || sStatus == 2 {
+                    // One bud in case and one out-of-ear (or disconnected): preserve whichever side is known in-case
+                    if !state.isLeftInCase && !state.isRightInCase {
+                        state.isLeftInCase = state.isLeftCharging || state.isLeftPausedAt80
+                        state.isRightInCase = state.isRightCharging || state.isRightPausedAt80
+                    }
+                }
+            } else {
+                // Exactly ONE bud is in ear (`pStatus == 0` XOR `sStatus == 0`) — allow Noise Control immediately!
+                let otherIsInCase = (pStatus == 2 || sStatus == 2)
+                if state.isRightCharging || state.isRightPausedAt80 || (state.isRightInCase && !state.isLeftInCase) {
+                    state.isLeftInEar = true
+                    state.isLeftInCase = false
+                    state.isLeftPausedAt80 = false
+                    state.isRightInEar = false
+                    state.isRightInCase = otherIsInCase || state.isRightCharging || state.isRightPausedAt80
+                } else if state.isLeftCharging || state.isLeftPausedAt80 || (state.isLeftInCase && !state.isRightInCase) {
+                    state.isRightInEar = true
+                    state.isRightInCase = false
+                    state.isRightPausedAt80 = false
+                    state.isLeftInEar = false
+                    state.isLeftInCase = otherIsInCase || state.isLeftCharging || state.isLeftPausedAt80
+                } else {
+                    // Side disambiguation not yet received from BLE/IOKit (e.g. both were 100% in case and one was just put in ear).
+                    // Mark one bud in ear right away so Noise Control unlocks immediately when one AirPod is worn with the case open.
+                    state.isLeftInEar = true
+                    state.isLeftInCase = false
+                    state.isLeftPausedAt80 = false
+                    state.isRightInEar = false
+                    state.isRightInCase = otherIsInCase
+                }
+            }
+        }
+    }
+
+    /// Reads real firmware version, case firmware version, and serial numbers for the paired AirPods Pro 3
+    /// from macOS's Bluetooth device cache asynchronously so About never shows stale hardcoded versions.
+    private func refreshHardwareMetadataIfNeeded() {
+        guard !didRefreshHardwareMetadata else { return }
+        didRefreshHardwareMetadata = true
+        let targetAddr = state.macAddress.replacingOccurrences(of: "-", with: ":").lowercased()
+
+        Task.detached(priority: .utility) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+            proc.arguments = ["SPBluetoothDataType", "-json"]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+            } catch {
+                return
+            }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+
+            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let entries = root["SPBluetoothDataType"] as? [[String: Any]],
+                  let bt = entries.first else {
+                return
+            }
+
+            let connected = (bt["device_connected"] as? [[String: Any]]) ?? []
+            let notConnected = (bt["device_not_connected"] as? [[String: Any]]) ?? []
+            let allDevices = connected + notConnected
+
+            var matchedInfo: [String: Any]?
+            for entry in allDevices {
+                for (_, rawVal) in entry {
+                    guard let info = rawVal as? [String: Any],
+                          let pidStr = info["device_productID"] as? String,
+                          let pidVal = UInt16(pidStr.replacingOccurrences(of: "0x", with: ""), radix: 16),
+                          AirPodsPro3Hardware.isAirPodsPro3(productID: pidVal) else {
+                        continue
+                    }
+                    let addr = (info["device_address"] as? String ?? "")
+                        .replacingOccurrences(of: "-", with: ":")
+                        .lowercased()
+                    if !targetAddr.isEmpty && addr == targetAddr {
+                        matchedInfo = info
+                        break
+                    }
+                    if matchedInfo == nil {
+                        matchedInfo = info
+                    }
+                }
+                if matchedInfo != nil && !targetAddr.isEmpty {
+                    let addr = (matchedInfo?["device_address"] as? String ?? "")
+                        .replacingOccurrences(of: "-", with: ":")
+                        .lowercased()
+                    if addr == targetAddr { break }
+                }
+            }
+
+            guard let info = matchedInfo else { return }
+            let fw = info["device_firmwareVersion"] as? String
+            let caseFW = info["device_caseVersion"] as? String
+            let serial = info["device_serialNumber"] as? String
+            let leftSerial = info["device_serialNumberLeft"] as? String
+            let rightSerial = info["device_serialNumberRight"] as? String
+
+            await MainActor.run {
+                let mgr = AirPodsPro3BluetoothManager.shared
+                let before = mgr.state
+                if let fw, !fw.isEmpty { mgr.state.firmwareVersion = fw }
+                if let caseFW, !caseFW.isEmpty { mgr.state.caseFirmwareVersion = caseFW }
+                if let serial, !serial.isEmpty { mgr.state.serialNumber = serial }
+                if let leftSerial, !leftSerial.isEmpty { mgr.state.leftSerialNumber = leftSerial }
+                if let rightSerial, !rightSerial.isEmpty { mgr.state.rightSerialNumber = rightSerial }
+                if mgr.state != before {
+                    mgr.persistAndReloadWidgets()
+                }
             }
         }
     }
@@ -312,6 +512,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     // MARK: - Isolated Hardware Controls (Delegated to AirPodsHardwareSwitchController)
 
     public func setListeningMode(_ mode: ListeningMode) {
+        guard state.canControlListeningMode else { return }
         lastUserModeChangeTime = Date()
         let onlyOneBudInEar = (state.isLeftInEar != state.isRightInEar) || (state.isLeftCharging != state.isRightCharging)
 
@@ -320,7 +521,8 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             mode,
             macAddress: state.macAddress,
             onlyOneBudInEar: onlyOneBudInEar,
-            oneBudANCEnabled: &state.oneBudANCEnabled
+            oneBudANCEnabled: &state.oneBudANCEnabled,
+            allowOffListeningMode: state.allowOffListeningMode
         )
         recordPacket(
             .tx,
@@ -589,6 +791,11 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         persistAndReloadWidgets()
     }
 
+    public func setWidgetBackgroundStyle(_ style: WidgetBackgroundStyle) {
+        state.widgetBackgroundStyle = style
+        persistAndReloadWidgets()
+    }
+
     // MARK: - L2CAP Transmit & Receive
 
     public func sendAACPFrame(_ data: Data, summary: String) {
@@ -614,25 +821,36 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                 case .leftBud, .singleHeadphone:
                     if reading.status != .disconnected {
                         state.leftBattery = reading.level
-                        state.isLeftCharging = (reading.status == .charging)
-                        if state.isLeftCharging {
+                        let rawCharging = (reading.status == .charging) && reading.level < 100
+                        let paused80 = !rawCharging && state.isLeftInCase && (78...82).contains(reading.level) && state.caseBattery >= 10
+                        state.isLeftPausedAt80 = paused80
+                        state.isLeftCharging = rawCharging && !paused80
+                        if state.isLeftCharging || paused80 {
                             state.isLeftInCase = true
                             state.isLeftInEar = false
                         }
+                        SharedBatteryStore.shared.saveLastBudBattery(left: reading.level)
                     }
                 case .rightBud:
                     if reading.status != .disconnected {
                         state.rightBattery = reading.level
-                        state.isRightCharging = (reading.status == .charging)
-                        if state.isRightCharging {
+                        let rawCharging = (reading.status == .charging) && reading.level < 100
+                        let paused80 = !rawCharging && state.isRightInCase && (78...82).contains(reading.level) && state.caseBattery >= 10
+                        state.isRightPausedAt80 = paused80
+                        state.isRightCharging = rawCharging && !paused80
+                        if state.isRightCharging || paused80 {
                             state.isRightInCase = true
                             state.isRightInEar = false
                         }
+                        SharedBatteryStore.shared.saveLastBudBattery(right: reading.level)
                     }
                 case .chargingCase:
                     if reading.status != .disconnected {
                         state.caseBattery = reading.level
-                        state.isCaseCharging = (reading.status == .charging)
+                        state.isCaseCharging = (reading.status == .charging) && reading.level < 100
+                        if state.isCaseCharging || !(78...82).contains(reading.level) {
+                            state.isCasePausedAt80 = false
+                        }
                         state.isCaseBeaconActive = true
                         SharedBatteryStore.shared.saveLastCaseBattery(reading.level)
                     }
@@ -736,15 +954,8 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     public func pauseSystemMediaPlayback() {
-        typealias MRMediaRemoteSendCommandFunc = @convention(c) (UInt32, AnyObject?) -> Bool
-        let path = "/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote"
-        guard let handle = dlopen(path, RTLD_LAZY),
-              let sym = dlsym(handle, "MRMediaRemoteSendCommand") else {
-            return
-        }
-        let sendCommand = unsafeBitCast(sym, to: MRMediaRemoteSendCommandFunc.self)
         let kMRPause: UInt32 = 1
-        _ = sendCommand(kMRPause, nil)
+        _ = Self.mediaRemoteSendCommand?(kMRPause, nil)
     }
 
     private static func defaultOutputDeviceID() -> AudioDeviceID? {
@@ -791,22 +1002,6 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         _ = AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, &clamped)
     }
 
-    // MARK: - Head Gestures via `CMHeadphoneMotionManager`
-
-    public func startHeadGestureTracking() {
-        guard motionManager.isDeviceMotionAvailable, !motionManager.isDeviceMotionActive else { return }
-        motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
-            guard let self, let motion else { return }
-            let pitchRate = motion.rotationRate.x
-            let yawRate = motion.rotationRate.z
-            if abs(pitchRate) > 2.6 && abs(pitchRate) > abs(yawRate) * 1.5 {
-                self.lastDetectedHeadGesture = .nodYes
-            } else if abs(yawRate) > 2.6 && abs(yawRate) > abs(pitchRate) * 1.5 {
-                self.lastDetectedHeadGesture = .shakeNo
-            }
-        }
-    }
-
     // MARK: - Live Poll Timer
 
     private func startLiveHardwarePollTimer() {
@@ -837,7 +1032,17 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     public func persistAndReloadWidgets() {
-        let sig = "\(state.leftBattery)-\(state.rightBattery)-\(state.caseBattery)-\(state.macBattery)-\(state.isLeftCharging)-\(state.isRightCharging)-\(state.isCaseCharging)-\(state.isMacCharging)-\(state.isMacPausedAt80)-\(state.widgetBudGroupingMode.rawValue)"
+        let sig = [
+            "\(state.isConnected)",
+            "\(state.isCaseBeaconActive)",
+            state.deviceName,
+            "\(state.leftBattery)-\(state.rightBattery)-\(state.caseBattery)-\(state.macBattery)",
+            "\(state.isLeftCharging)-\(state.isRightCharging)-\(state.isCaseCharging)-\(state.isMacCharging)",
+            "\(state.isLeftPausedAt80)-\(state.isRightPausedAt80)-\(state.isCasePausedAt80)-\(state.isMacPausedAt80)",
+            "\(state.isLeftInCase)-\(state.isRightInCase)",
+            state.widgetBudGroupingMode.rawValue,
+            state.effectiveWidgetBackgroundStyle.rawValue
+        ].joined(separator: "|")
         let shouldReload = (sig != lastWidgetReloadSignature)
         if shouldReload {
             lastWidgetReloadSignature = sig
@@ -846,10 +1051,10 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     /// Performs a brief (<1s) non-duplicate BLE advertisement peek (`AllowDuplicatesKey: false`)
-    /// every 12 seconds to capture the live 1% Case battery and charging state when a bud is inserted,
-    /// then immediately calls `stopScan()` so it never interferes with Classic Bluetooth audio.
+    /// every 30 seconds to nudge `bluetoothd` into logging fresh iCloud-decrypted `0x2029` Case packets
+    /// (and decrypt directly if `encKey` is available), then immediately stops scanning.
     private func triggerOneShotBLECasePeekIfNeeded() {
-        guard Date().timeIntervalSince(lastBLEPeekTime) >= 12.0 else { return }
+        guard Date().timeIntervalSince(lastBLEPeekTime) >= 30.0 else { return }
         lastBLEPeekTime = Date()
 
         if blePeekCentral == nil {
@@ -866,39 +1071,46 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     public func applyDecodedBLEAdvertisement(_ decoded: DecryptedBLEBatteryState) {
-        guard AirPodsPro3Hardware.productIDs.contains(decoded.modelID) || decoded.isCaseOnlyBeacon else {
+        // Strictly accept ONLY verified AirPods Pro 3 (`0x2027`, `0x2028`, `0x2029`)
+        // high-precision (decrypted 1%) telemetry — never non-APP3 AirPods, never raw ciphertext,
+        // and never coarse 10% nibbles from unrelated nearby devices.
+        guard AirPodsPro3Hardware.isAirPodsPro3(productID: decoded.modelID),
+              decoded.isHighPrecision else {
             return
         }
 
         let before = state
-        if (1...100).contains(decoded.caseBattery) {
+        state.isCaseLidOpen = decoded.isLidOpen
+
+        if (0...100).contains(decoded.caseBattery) {
             state.caseBattery = decoded.caseBattery
             state.isCaseCharging = decoded.isCaseCharging
+            state.isCasePausedAt80 = decoded.isCasePausedAt80
             state.isCaseBeaconActive = true
             SharedBatteryStore.shared.saveLastCaseBattery(decoded.caseBattery)
         }
-        if (1...100).contains(decoded.leftBattery) {
+        if (0...100).contains(decoded.leftBattery) {
             state.leftBattery = decoded.leftBattery
             state.isLeftCharging = decoded.isLeftCharging
-            state.isLeftInCase = decoded.isLeftCharging
-            if decoded.isLeftCharging {
-                state.isLeftInEar = false
-            }
+            state.isLeftPausedAt80 = decoded.isLeftPausedAt80
+            state.isLeftInCase = decoded.isLeftInCase
+            state.isLeftInEar = decoded.isLeftInCase ? false : decoded.isLeftInEar
             SharedBatteryStore.shared.saveLastBudBattery(left: decoded.leftBattery)
         } else if decoded.isCaseOnlyBeacon && decoded.leftBattery < 0 {
             state.isLeftCharging = false
+            state.isLeftPausedAt80 = false
             state.isLeftInCase = false
         }
-        if (1...100).contains(decoded.rightBattery) {
+        if (0...100).contains(decoded.rightBattery) {
             state.rightBattery = decoded.rightBattery
             state.isRightCharging = decoded.isRightCharging
-            state.isRightInCase = decoded.isRightCharging
-            if decoded.isRightCharging {
-                state.isRightInEar = false
-            }
+            state.isRightPausedAt80 = decoded.isRightPausedAt80
+            state.isRightInCase = decoded.isRightInCase
+            state.isRightInEar = decoded.isRightInCase ? false : decoded.isRightInEar
             SharedBatteryStore.shared.saveLastBudBattery(right: decoded.rightBattery)
         } else if decoded.isCaseOnlyBeacon && decoded.rightBattery < 0 {
             state.isRightCharging = false
+            state.isRightPausedAt80 = false
             state.isRightInCase = false
         }
         connectionStatusDescription = state.placementSummary
@@ -907,7 +1119,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         }
     }
 
-    nonisolated private static func parseAMfDPackets(fromLogChunk text: String) -> [Data] {
+    /// Extracts only AirPods Pro 3 Continuity `0x07` `AMfD <...>` payloads (`06 29 20`, `01 27 20`, `01 28 20`)
+    /// from `bluetoothd` log text.
+    nonisolated public static func parseAPP3AMfDPackets(fromLogChunk text: String) -> [Data] {
         var results: [Data] = []
         var searchRange = text.startIndex..<text.endIndex
         while let markerRange = text.range(of: "AMfD <", range: searchRange) {
@@ -915,16 +1129,29 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             guard let endRange = text.range(of: ">", range: start..<text.endIndex) else { break }
             let hexSlice = text[start..<endRange.lowerBound]
             let bytes = hexSlice.split(whereSeparator: { $0.isWhitespace }).compactMap { UInt8($0, radix: 16) }
-            if bytes.count >= 11 {
-                results.append(Data(bytes))
+            // Verify Apple Company ID (`4C 00`), Continuity `07`, and exact APP3 subType + modelID header:
+            // - `06 29 20` (decrypted A3122 U2 Case beacon)
+            // - `01 27 20` / `01 28 20` (AirPods Pro 3 Proximity Pairing)
+            if bytes.count >= 13,
+               bytes[0] == 0x4C, bytes[1] == 0x00, bytes[2] == 0x07 {
+                let subType = bytes[4]
+                let modelID = UInt16(bytes[5]) | (UInt16(bytes[6]) << 8)
+                if (subType == 0x06 || subType == 0x01) && AirPodsPro3Hardware.isAirPodsPro3(productID: modelID) {
+                    results.append(Data(bytes))
+                }
             }
             searchRange = endRange.upperBound..<text.endIndex
         }
         return results
     }
 
+    private static let bluetoothdLogPredicate =
+        "subsystem == \"com.apple.bluetooth\" AND category == \"CBDaemonServer\" AND eventMessage CONTAINS \"AMfD <4c 00 07\" AND (eventMessage CONTAINS \"06 29 20\" OR eventMessage CONTAINS \"01 27 20\" OR eventMessage CONTAINS \"01 28 20\")"
+
     private func startBluetoothdMagicPairingLogStream() {
         guard logStreamProcess == nil else { return }
+
+        let predicate = Self.bluetoothdLogPredicate
 
         // 1. One-shot 3-minute lookback so we immediately pick up the latest closed-lid 0x2029 Case broadcast at launch
         Task.detached(priority: .utility) {
@@ -933,19 +1160,28 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             lookback.arguments = [
                 "show",
                 "--last", "3m",
-                "--predicate", "process == \"bluetoothd\" AND (eventMessage CONTAINS \"29 20\" OR eventMessage CONTAINS \"27 20\")"
+                "--style", "compact",
+                "--predicate", predicate
             ]
             let pipe = Pipe()
             lookback.standardOutput = pipe
             lookback.standardError = FileHandle.nullDevice
-            try? lookback.run()
+            do {
+                try lookback.run()
+            } catch {
+                return
+            }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             lookback.waitUntilExit()
             if let text = String(data: data, encoding: .utf8) {
-                let packets = Self.parseAMfDPackets(fromLogChunk: text)
+                let packets = Self.parseAPP3AMfDPackets(fromLogChunk: text)
                 await MainActor.run {
                     for pkt in packets {
-                        if let decoded = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: pkt, encKey: nil) {
+                        if let decoded = BLEProximityDecryptor.parseProximityAdvertisement(
+                            manufacturerData: pkt,
+                            encKey: nil,
+                            isAlreadyDecrypted: true
+                        ) {
                             AirPodsPro3BluetoothManager.shared.applyDecodedBLEAdvertisement(decoded)
                         }
                     }
@@ -953,34 +1189,74 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             }
         }
 
-        // 2. Real-time stream of bluetoothd's iCloud-decrypted 0x2029 (Closed U2 Case) & 0x2027 BLE logs
+        // 2. Real-time stream of bluetoothd's iCloud-decrypted 0x2029 (Closed U2 Case) & 0x2027/0x2028 BLE logs
         let stream = Process()
         stream.executableURL = URL(fileURLWithPath: "/usr/bin/log")
         stream.arguments = [
             "stream",
             "--style", "compact",
-            "--predicate", "process == \"bluetoothd\" AND (eventMessage CONTAINS \"29 20\" OR eventMessage CONTAINS \"27 20\")"
+            "--predicate", predicate
         ]
         let pipe = Pipe()
         stream.standardOutput = pipe
         stream.standardError = FileHandle.nullDevice
 
+        // Line-buffer chunks so an `AMfD <...>` frame split across two pipe reads is never truncated,
+        // and clear `readabilityHandler` on EOF to prevent a 100% CPU busy loop if the stream exits.
+        final class LockedLineBuffer: @unchecked Sendable {
+            private let lock = NSLock()
+            private var buffer = ""
+
+            func appendAndDrainLines(_ chunk: String) -> String {
+                lock.lock()
+                defer { lock.unlock() }
+                buffer.append(chunk)
+                if let lastNewline = buffer.lastIndex(of: "\n") {
+                    let completed = String(buffer[...lastNewline])
+                    buffer.removeSubrange(...lastNewline)
+                    return completed
+                }
+                if buffer.count > 65536 {
+                    buffer.removeAll()
+                }
+                return ""
+            }
+        }
+
+        let lineBuffer = LockedLineBuffer()
+
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            let packets = Self.parseAMfDPackets(fromLogChunk: text)
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let chunk = String(data: data, encoding: .utf8) else { return }
+
+            let completedText = lineBuffer.appendAndDrainLines(chunk)
+            guard !completedText.isEmpty else { return }
+            let packets = Self.parseAPP3AMfDPackets(fromLogChunk: completedText)
             guard !packets.isEmpty else { return }
             Task { @MainActor in
                 for pkt in packets {
-                    if let decoded = BLEProximityDecryptor.parseProximityAdvertisement(manufacturerData: pkt, encKey: nil) {
+                    if let decoded = BLEProximityDecryptor.parseProximityAdvertisement(
+                        manufacturerData: pkt,
+                        encKey: nil,
+                        isAlreadyDecrypted: true
+                    ) {
                         AirPodsPro3BluetoothManager.shared.applyDecodedBLEAdvertisement(decoded)
                     }
                 }
             }
         }
 
-        try? stream.run()
-        self.logStreamProcess = stream
+        do {
+            try stream.run()
+            self.logStreamProcess = stream
+            self.logStreamPipe = pipe
+        } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+        }
     }
 }
 
@@ -1011,14 +1287,18 @@ extension AirPodsPro3BluetoothManager: CBCentralManagerDelegate {
         }
 
         Task { @MainActor in
+            // Raw over-the-air BLE payload: `isAlreadyDecrypted` MUST be `false` so encrypted
+            // `0x06` / `0x01` ciphertext bytes are NEVER interpreted as battery percentages.
             guard let decoded = BLEProximityDecryptor.parseProximityAdvertisement(
                 manufacturerData: mfg,
-                encKey: self.encKey
+                encKey: self.encKey,
+                isAlreadyDecrypted: false
             ) else {
                 return
             }
 
-            guard AirPodsPro3Hardware.productIDs.contains(decoded.modelID) || decoded.isCaseOnlyBeacon else {
+            guard AirPodsPro3Hardware.isAirPodsPro3(productID: decoded.modelID),
+                  decoded.isHighPrecision else {
                 return
             }
 

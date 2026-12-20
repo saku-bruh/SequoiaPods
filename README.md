@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="Assets/AppIcon.png" width="128" height="128" alt="SequoiaPods Icon">
+  <img src="Assets/AppIcon.png" width="176" height="176" alt="SequoiaPods Icon">
 </p>
 
 <h1 align="center">SequoiaPods</h1>
@@ -8,18 +8,28 @@
   Native AirPods Pro 3 menu bar controls &amp; 1:1 Desktop / Notification Center Battery Widgets for <strong>macOS Sequoia (15.x)</strong>.
 </p>
 
+<p align="center">
+  <img src="Assets/screenshot-widgets.png" alt="SequoiaPods Desktop and Notification Center Battery Widgets (Default Gray & AMOLED Black)" width="820">
+</p>
+
+<p align="center">
+  <img src="Assets/screenshot-popover.png" alt="SequoiaPods Menu Bar Popover (Active Noise Control & In-Case Optimized Charging)" width="760">
+</p>
+
 ---
 
 A menu bar app and WidgetKit extension that brings **AirPods Pro 3** support to **macOS Sequoia (15.x)**, which shipped before the Pro 3 existed. Sequoia pairs with them and plays audio, but it has no Pro 3 glyphs (`airpods.pro.gen3` / `airpods.pro.gen3.chargingcase.wireless.fill`) and falls back to generic over-ear headphone icons in widgets. SequoiaPods adds the SF Symbols 7 AirPods Pro 3 glyphs, 1:1 Desktop & Notification Center battery widgets, and native noise-control UI.
 
 ## What it does
 
-- **1:1 macOS Sequoia Battery Widgets (`Small`, `Medium`, `Large`):** Desktop and Notification Center widgets built with WidgetKit that match Apple's native `Batteries` widget pixel-for-pixel, featuring SF Symbols 7 AirPods Pro 3 headphone (`airpods.pro.gen3`, `.left`, `.right`) and buttonless U2 MagSafe Case (`airpods.pro.gen3.chargingcase.wireless.fill`) icons, charging bolt cutouts, and persistent last-known Case battery tracking.
-- **Battery Telemetry:** Left, right, and case percentages in 1% steps with charging state, combining `IOPSCopyPowerSourcesByType(0)`, `CBClassicPeer`, and brief non-duplicate passive BLE (`0x07`) case peeks.
-- **Noise Control:** Off, Transparency, Adaptive, and Noise Cancellation as four buttons using the same `CBClassicPeer` system path Control Center uses, so switching here and in Control Center stay in sync.
-- **Volume:** A Sequoia-style sound slider in the popover and in Settings that follows changes from the keyboard or Control Center.
-- **Settings:** Noise Cancellation with One AirPod, Off listening mode, ear detection, automatic connection to this Mac, microphone side, and widget earbud ring grouping (`Automatic`, `Combined`, `Split L / R`).
-- **Pro 3 Glyphs:** Vector copies of the SF Symbols 7 AirPods Pro 3 and case glyphs, which Sequoia's SF Symbols 6 doesn't have.
+- **1:1 macOS Sequoia Battery Widgets (`Small`, `Medium`, `Large`):** Desktop and Notification Center widgets built with WidgetKit featuring SF Symbols 7 AirPods Pro 3 headphone (`airpods.pro.gen3`, `.left`, `.right`) and buttonless U2 MagSafe Case (`airpods.pro.gen3.chargingcase.wireless.fill`) icons, smooth charging bolt & Optimized Charging plug cutouts, and persistent last-known Case battery tracking.
+- **Default Gray & AMOLED Black Widget Backgrounds:** Toggle between native macOS Sequoia gray and pure `#000000` AMOLED Black right from **Settings → Batteries Widget**.
+- **macOS Accent Color Aware:** Follows System Settings → Appearance → Accent color automatically — stays native green/red in **Multicolor**, matches **Blue, Purple, Pink, Red, Orange, Yellow, Green, or Graphite** when selected, and preserves the low-battery warning color switch (red across non-red schemes, high-contrast Low Power amber-yellow for the Red accent scheme).
+- **Strict AirPods Pro 3 Filtering & 1% Telemetry:** Matches only genuine AirPods Pro 3 (`0x2027` / `0x2028`) and the A3122 U2 MagSafe Case (`0x2029`), ignoring other AirPods models and rejecting encrypted over-the-air BLE ciphertext so battery levels stay accurate when the case is closed.
+- **Optimized Battery Charging (80% Limit):** Displays a dedicated plug indicator and `"80% Limit"` / `"Optimized"` status when macOS or AirPods pause charging at 80%.
+- **Smart Noise Control & In-Case Detection:** Off, Transparency, Adaptive, and Noise Cancellation buttons route through `CBClassicPeer` (staying in sync with Control Center and preserving Apple handoff), automatically lock when both buds are in the case, and unlock as soon as at least one AirPod is in your ear.
+- **Volume & Settings:** A Sequoia-style sound slider that tracks keyboard/Control Center volume changes, Noise Cancellation with One AirPod, Off listening mode, ear detection, automatic connection, microphone side, Open at Login, and widget earbud ring grouping (`Automatic`, `Combined`, `Split L / R`).
+- **Minimal Permissions:** Requests only Bluetooth (no Full Disk Access or Motion permissions).
 
 It keeps `bluetoothd`'s native control session intact during normal operation, so **handoff between your Mac, iPhone, and iPad keeps working**, along with audio ownership and Control Center.
 

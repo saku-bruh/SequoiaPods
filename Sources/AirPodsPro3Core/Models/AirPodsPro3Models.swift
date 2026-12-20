@@ -11,8 +11,15 @@ public enum AirPodsPro3Hardware {
     /// - `0x2029` (`Device1,8233`, A3122 U2 MagSafe Charging Case BLE `29 20`)
     public static let productIDs: Set<UInt16> = [0x2027, 0x2028, 0x2029]
 
-    /// Legacy AirPods Pro 1/2 Product IDs for fallback detection
-    public static let legacyProProductIDs: Set<UInt16> = [0x200E, 0x2014, 0x2024]
+    /// Returns `true` only for genuine AirPods Pro 3 Product IDs (`0x2027`, `0x2028`, `0x2029`).
+    public static func isAirPodsPro3(productID: UInt16) -> Bool {
+        productIDs.contains(productID)
+    }
+
+    public static func isAirPodsPro3(productID: Int) -> Bool {
+        guard let pid = UInt16(exactly: productID) else { return false }
+        return productIDs.contains(pid)
+    }
 
     /// Apple Accessory Control Protocol (AACP / AAP) over Classic Bluetooth L2CAP
     public static let aacpL2CAPPSM: UInt16 = 0x1001 // 4097
@@ -261,6 +268,11 @@ public enum WidgetBudGroupingMode: String, Codable, CaseIterable, Sendable {
     case alwaysSplit = "Split L / R"
 }
 
+public enum WidgetBackgroundStyle: String, Codable, CaseIterable, Sendable {
+    case systemGray = "Default Gray"
+    case amoledBlack = "AMOLED Black"
+}
+
 public struct AirPodsPro3State: Codable, Sendable, Equatable {
     public var deviceName: String
     public var macAddress: String
@@ -326,39 +338,44 @@ public struct AirPodsPro3State: Codable, Sendable, Equatable {
 
     // Widget Preferences
     public var widgetBudGroupingMode: WidgetBudGroupingMode
+    public var widgetBackgroundStyle: WidgetBackgroundStyle?
     public var lastUpdated: Date
+
+    public var effectiveWidgetBackgroundStyle: WidgetBackgroundStyle {
+        widgetBackgroundStyle ?? .systemGray
+    }
 
     public init(
         deviceName: String = "AirPods Pro³",
-        macAddress: String = "F8:1E:49:B0:31:96",
+        macAddress: String = "",
         productID: UInt16 = 0x2027,
-        firmwareVersion: String = "9B45a",
-        caseFirmwareVersion: String = "90.1.45",
-        serialNumber: String = "NWDK9VGYYJ",
-        leftSerialNumber: String = "GMVHTL28HT60000UHZ",
-        rightSerialNumber: String = "GMPHTN29CAJ0000UHY",
-        isConnected: Bool = true,
+        firmwareVersion: String = "—",
+        caseFirmwareVersion: String = "—",
+        serialNumber: String = "—",
+        leftSerialNumber: String = "",
+        rightSerialNumber: String = "",
+        isConnected: Bool = false,
         isSimulatedHardware: Bool = false,
-        leftBattery: Int = 53,
-        rightBattery: Int = 42,
-        caseBattery: Int = 66,
+        leftBattery: Int = -1,
+        rightBattery: Int = -1,
+        caseBattery: Int = -1,
         isLeftCharging: Bool = false,
         isRightCharging: Bool = false,
         isCaseCharging: Bool = false,
         isLeftPausedAt80: Bool = false,
         isRightPausedAt80: Bool = false,
         isCasePausedAt80: Bool = false,
-        isLeftInEar: Bool = true,
-        isRightInEar: Bool = true,
+        isLeftInEar: Bool = false,
+        isRightInEar: Bool = false,
         isLeftInCase: Bool = false,
         isRightInCase: Bool = false,
         isCaseLidOpen: Bool = false,
-        isCaseBeaconActive: Bool = true,
+        isCaseBeaconActive: Bool = false,
         macName: String = Host.current().localizedName ?? "MacBook Pro",
-        macBattery: Int = 80,
+        macBattery: Int = 100,
         isMacCharging: Bool = false,
-        isMacOnACPower: Bool = true,
-        isMacPausedAt80: Bool = true,
+        isMacOnACPower: Bool = false,
+        isMacPausedAt80: Bool = false,
         listeningMode: ListeningMode = .anc,
         listeningModeConfigsMask: UInt32 = 0x0E,
         inEarDetectionEnabled: Bool = true,
@@ -381,6 +398,7 @@ public struct AirPodsPro3State: Codable, Sendable, Equatable {
         heartRateHistory: [HeartRateSample] = [],
         hearingHealth: HearingHealthConfiguration = HearingHealthConfiguration(),
         widgetBudGroupingMode: WidgetBudGroupingMode = .automatic,
+        widgetBackgroundStyle: WidgetBackgroundStyle? = .systemGray,
         lastUpdated: Date = Date()
     ) {
         self.deviceName = deviceName
@@ -435,13 +453,14 @@ public struct AirPodsPro3State: Codable, Sendable, Equatable {
         self.heartRateHistory = heartRateHistory
         self.hearingHealth = hearingHealth
         self.widgetBudGroupingMode = widgetBudGroupingMode
+        self.widgetBackgroundStyle = widgetBackgroundStyle
         self.lastUpdated = lastUpdated
     }
 
     /// Determines whether the macOS Sequoia Battery widget should render a single
     /// combined `airpods.pro.gen3` ring or split `airpods.pro.gen3.left` / `.right` rings.
-    /// Splits automatically whenever one bud is in the case/charging while the other is in the ear,
-    /// or when Left and Right battery differ by >= 4%.
+    /// Splits automatically whenever one bud is in the case/charging/paused while the other is not,
+    /// or when Left and Right battery differ by >= 10%.
     public var shouldDisplayCombinedBudsRing: Bool {
         switch widgetBudGroupingMode {
         case .alwaysCombined:
@@ -451,6 +470,7 @@ public struct AirPodsPro3State: Codable, Sendable, Equatable {
         case .automatic:
             guard leftBattery >= 0, rightBattery >= 0 else { return false }
             if isLeftCharging != isRightCharging { return false }
+            if isLeftPausedAt80 != isRightPausedAt80 { return false }
             if isLeftInCase != isRightInCase { return false }
             return abs(leftBattery - rightBattery) < 10
         }
@@ -471,23 +491,67 @@ public struct AirPodsPro3State: Codable, Sendable, Equatable {
         isLeftPausedAt80 || isRightPausedAt80
     }
 
-    /// Clean human-readable placement summary (e.g. "Left in Ear · Right in Case")
+    /// True when neither AirPod is in an ear and both are sitting inside the charging case
+    /// (whether the lid is open/connected or closed via the U2 case beacon).
+    public var areBothBudsInCase: Bool {
+        if isLeftInEar || isRightInEar { return false }
+        if isLeftInCase && isRightInCase { return true }
+        if !isConnected && isCaseBeaconActive && (isLeftInCase || isRightInCase || leftBattery >= 0 || rightBattery >= 0) {
+            return true
+        }
+        return false
+    }
+
+    /// Noise Control (Off / Transparency / Adaptive / Noise Cancellation) can only be changed
+    /// while connected with at least one AirPod in an ear (including when the case is open and
+    /// the other bud is in the case), or outside the case if Automatic Ear Detection is disabled.
+    public var canControlListeningMode: Bool {
+        guard isConnected else { return false }
+        if isLeftInEar || isRightInEar { return true }
+        if !inEarDetectionEnabled && !areBothBudsInCase { return true }
+        return false
+    }
+
+    /// Clean human-readable placement summary (e.g. "Left in Ear · Right in Case", "In Case")
     public var placementSummary: String {
-        guard isConnected else { return "Disconnected" }
+        if !isConnected {
+            if isCaseBeaconActive {
+                if isLeftPausedAt80 || isRightPausedAt80 {
+                    return "In Case · Optimized Charging (80%)"
+                }
+                if isLeftCharging && isRightCharging {
+                    return "Charging in Case"
+                }
+                if isCaseCharging {
+                    return "In Case · Case Charging"
+                }
+                if isCasePausedAt80 {
+                    return "In Case · Case at 80% Limit"
+                }
+                return "In Case"
+            }
+            return "Disconnected"
+        }
         if isLeftInEar && isRightInEar {
             return "Both in Ears · \(listeningMode.title)"
-        } else if isLeftInEar && (isRightInCase || isRightCharging) {
+        } else if isLeftInEar && (isRightInCase || isRightCharging || isRightPausedAt80) {
             return "Left in Ear · Right in Case"
-        } else if isRightInEar && (isLeftInCase || isLeftCharging) {
+        } else if isRightInEar && (isLeftInCase || isLeftCharging || isLeftPausedAt80) {
             return "Right in Ear · Left in Case"
         } else if isLeftInEar {
-            return "Left in Ear"
+            return "Left in Ear · \(listeningMode.title)"
         } else if isRightInEar {
-            return "Right in Ear"
+            return "Right in Ear · \(listeningMode.title)"
+        } else if isLeftPausedAt80 && isRightPausedAt80 {
+            return "In Case · Optimized Charging (80%)"
         } else if isLeftCharging && isRightCharging {
-            return "Both Charging in Case"
+            return "Charging in Case"
+        } else if isLeftInCase && isRightInCase {
+            return isCaseLidOpen ? "In Case · Lid Open" : "In Case"
+        } else if isLeftInCase || isRightInCase {
+            return "In Case"
         }
-        return "Connected · \(listeningMode.title)"
+        return inEarDetectionEnabled ? "Not in Ears" : "Connected · \(listeningMode.title)"
     }
 }
 

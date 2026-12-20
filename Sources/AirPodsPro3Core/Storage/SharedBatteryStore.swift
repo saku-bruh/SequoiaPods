@@ -56,7 +56,7 @@ public final class SharedBatteryStore: @unchecked Sendable {
     }
 
     public func saveLastCaseBattery(_ pct: Int) {
-        guard (1...100).contains(pct) else { return }
+        guard (0...100).contains(pct) else { return }
         try? "\(pct)".data(using: .utf8)?.write(to: lastCaseBatteryFileURL, options: .atomic)
         UserDefaults.standard.set(pct, forKey: "sequoiapods_last_case_battery_v1")
     }
@@ -64,18 +64,21 @@ public final class SharedBatteryStore: @unchecked Sendable {
     public func loadLastCaseBattery() -> Int {
         if let str = try? String(contentsOf: lastCaseBatteryFileURL, encoding: .utf8),
            let val = Int(str.trimmingCharacters(in: .whitespacesAndNewlines)),
-           (1...100).contains(val) {
+           (0...100).contains(val) {
             return val
         }
-        let def = UserDefaults.standard.integer(forKey: "sequoiapods_last_case_battery_v1")
-        return (1...100).contains(def) ? def : 66
+        if let num = UserDefaults.standard.object(forKey: "sequoiapods_last_case_battery_v1") as? Int,
+           (0...100).contains(num) {
+            return num
+        }
+        return -1
     }
 
     public func saveLastBudBattery(left: Int? = nil, right: Int? = nil) {
-        if let left, (1...100).contains(left) {
+        if let left, (0...100).contains(left) {
             try? "\(left)".data(using: .utf8)?.write(to: lastLeftBatteryFileURL, options: .atomic)
         }
-        if let right, (1...100).contains(right) {
+        if let right, (0...100).contains(right) {
             try? "\(right)".data(using: .utf8)?.write(to: lastRightBatteryFileURL, options: .atomic)
         }
     }
@@ -83,19 +86,19 @@ public final class SharedBatteryStore: @unchecked Sendable {
     public func loadLastLeftBattery() -> Int {
         if let str = try? String(contentsOf: lastLeftBatteryFileURL, encoding: .utf8),
            let val = Int(str.trimmingCharacters(in: .whitespacesAndNewlines)),
-           (1...100).contains(val) {
+           (0...100).contains(val) {
             return val
         }
-        return 53
+        return -1
     }
 
     public func loadLastRightBattery() -> Int {
         if let str = try? String(contentsOf: lastRightBatteryFileURL, encoding: .utf8),
            let val = Int(str.trimmingCharacters(in: .whitespacesAndNewlines)),
-           (1...100).contains(val) {
+           (0...100).contains(val) {
             return val
         }
-        return 42
+        return -1
     }
 
     private init() {}
@@ -104,7 +107,8 @@ public final class SharedBatteryStore: @unchecked Sendable {
 
     public func saveState(_ state: AirPodsPro3State, reloadWidget: Bool = true) {
         var mutable = state
-        Self.applyLiveIOKitPowerSources(to: &mutable, includeAccessories: true)
+        // Overlay live host Mac battery without clobbering already-merged L2CAP/BLE accessory state.
+        Self.applyLiveIOKitPowerSources(to: &mutable, includeAccessories: false, persistLastKnown: false)
         mutable.lastUpdated = Date()
 
         guard let data = try? encoder.encode(mutable) else { return }
@@ -116,34 +120,33 @@ public final class SharedBatteryStore: @unchecked Sendable {
 
         if reloadWidget {
             WidgetCenter.shared.reloadTimelines(ofKind: Self.widgetKind)
-            WidgetCenter.shared.reloadAllTimelines()
         }
     }
 
     /// Reads the latest state and overlays live kernel IOKit power sources (`IOPSCopyPowerSourcesByType(0)`)
     /// so the widget always reflects up-to-the-second battery percentages and connection state.
     public func loadCachedStateOnly() -> AirPodsPro3State {
-        return loadState()
+        return loadState(persistLastKnown: false)
     }
 
-    public func loadState() -> AirPodsPro3State {
+    public func loadState(persistLastKnown: Bool = true) -> AirPodsPro3State {
         // 1. Try App Support JSON file
         if let data = try? Data(contentsOf: sharedStateFileURL),
            var decoded = try? decoder.decode(AirPodsPro3State.self, from: data) {
-            Self.applyLiveIOKitPowerSources(to: &decoded)
+            Self.applyLiveIOKitPowerSources(to: &decoded, includeAccessories: true, persistLastKnown: persistLastKnown)
             return decoded
         }
 
         // 2. Try standard UserDefaults
         if let data = UserDefaults.standard.data(forKey: Self.stateDefaultsKey),
            var decoded = try? decoder.decode(AirPodsPro3State.self, from: data) {
-            Self.applyLiveIOKitPowerSources(to: &decoded)
+            Self.applyLiveIOKitPowerSources(to: &decoded, includeAccessories: true, persistLastKnown: persistLastKnown)
             return decoded
         }
 
         // 3. Build live state directly from IOKit power sources
         var fallback = AirPodsPro3State()
-        Self.applyLiveIOKitPowerSources(to: &fallback)
+        Self.applyLiveIOKitPowerSources(to: &fallback, includeAccessories: true, persistLastKnown: persistLastKnown)
         return fallback
     }
 
@@ -169,28 +172,39 @@ public final class SharedBatteryStore: @unchecked Sendable {
 
     // MARK: - Live Kernel Power Sources (`IOPSCopyPowerSourcesByType(kIOPSSourceAll)`)
 
-    /// Reads both the internal MacBook battery AND all connected Bluetooth accessory power sources
-    /// (`Left`, `Right`, `Case`) directly from `IOPSCopyPowerSourcesByType(0)` (`kIOPSSourceAll`).
-    /// Also detects whether the Mac or any AirPod/Case is paused at the 80% Optimized Charge Limit!
-    public static func applyLiveIOKitPowerSources(to state: inout AirPodsPro3State, includeAccessories: Bool = true) {
+    private typealias CopyPowerSourcesByTypeFn = @convention(c) (Int32) -> Unmanaged<CFTypeRef>?
+
+    /// Resolved once so periodic polls never repeatedly `dlopen`/`dlsym` IOKit.
+    private static let copyPowerSourcesByType: CopyPowerSourcesByTypeFn? = {
+        guard let handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY),
+              let sym = dlsym(handle, "IOPSCopyPowerSourcesByType") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CopyPowerSourcesByTypeFn.self)
+    }()
+
+    /// Reads both the internal MacBook battery AND all connected AirPods Pro 3 (`0x2027`/`0x2028`/`0x2029`)
+    /// accessory power sources (`Left`, `Right`, `Case`) directly from `IOPSCopyPowerSourcesByType(0)`.
+    /// Returns `true` if at least one AirPods Pro 3 accessory power source is currently active in IOKit.
+    @discardableResult
+    public static func applyLiveIOKitPowerSources(
+        to state: inout AirPodsPro3State,
+        includeAccessories: Bool = true,
+        persistLastKnown: Bool = true
+    ) -> Bool {
         let hostName = Host.current().localizedName ?? "MacBook Pro"
         state.macName = hostName
 
-        typealias CopyByTypeFn = @convention(c) (Int32) -> Unmanaged<CFTypeRef>?
         let snapshot: CFTypeRef? = {
-            if let handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY),
-               let sym = dlsym(handle, "IOPSCopyPowerSourcesByType") {
-                let fn = unsafeBitCast(sym, to: CopyByTypeFn.self)
-                if let allBlob = fn(0)?.takeRetainedValue() {
-                    return allBlob
-                }
+            if let fn = copyPowerSourcesByType, let allBlob = fn(0)?.takeRetainedValue() {
+                return allBlob
             }
             return IOPSCopyPowerSourcesInfo()?.takeRetainedValue()
         }()
 
         guard let snapshot,
               let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
-            return
+            return false
         }
 
         let prevLeft = state.leftBattery
@@ -199,6 +213,9 @@ public final class SharedBatteryStore: @unchecked Sendable {
         let prevLeftChg = state.isLeftCharging
         let prevRightChg = state.isRightCharging
         let prevCaseChg = state.isCaseCharging
+        let prevLeftPaused = state.isLeftPausedAt80
+        let prevRightPaused = state.isRightPausedAt80
+        let prevCasePaused = state.isCasePausedAt80
 
         var foundLeftAccessory = false
         var foundRightAccessory = false
@@ -217,6 +234,7 @@ public final class SharedBatteryStore: @unchecked Sendable {
             let powerSourceState = desc[kIOPSPowerSourceStateKey as String] as? String ?? ""
             let isOnACPower = (powerSourceState == (kIOPSACPowerValue as String))
             let optimizedEngaged = (desc["Optimized Battery Charging Engaged"] as? Int ?? 0) != 0
+                || (desc["Optimized Battery Charging Engaged"] as? Bool == true)
             let isPausedAt80 = (isOnACPower && !rawIsCharging && (75...85).contains(pct)) || optimizedEngaged
             let isCharging = rawIsCharging && pct < 100 && !isPausedAt80
 
@@ -232,15 +250,14 @@ public final class SharedBatteryStore: @unchecked Sendable {
                 let category = desc["Accessory Category"] as? String ?? ""
                 let address = desc["Accessory Identifier"] as? String ?? ""
 
-                guard AirPodsPro3Hardware.productIDs.contains(UInt16(pid))
-                    || AirPodsPro3Hardware.legacyProProductIDs.contains(UInt16(pid))
-                    || name.localizedCaseInsensitiveContains("AirPods") else {
+                // Strictly match AirPods Pro 3 (`0x2027`, `0x2028`, `0x2029`) only —
+                // never match legacy AirPods Pro 1/2 or unrelated AirPods by name.
+                guard AirPodsPro3Hardware.isAirPodsPro3(productID: pid),
+                      let pidU16 = UInt16(exactly: pid) else {
                     continue
                 }
 
-                if pid > 0 {
-                    state.productID = UInt16(pid)
-                }
+                state.productID = pidU16
                 if !address.isEmpty {
                     state.macAddress = address
                 }
@@ -252,58 +269,80 @@ public final class SharedBatteryStore: @unchecked Sendable {
 
                 if partID.caseInsensitiveCompare("Left") == .orderedSame {
                     foundLeftAccessory = true
+                    let preservedPaused80 = !rawIsCharging && (78...82).contains(pct) && !state.isLeftInEar && prevLeftPaused
+                    let effectivePaused80 = isPausedAt80 || preservedPaused80
                     state.leftBattery = pct
-                    state.isLeftCharging = isCharging
-                    state.isLeftPausedAt80 = isPausedAt80
-                    state.isLeftInCase = isCharging || isOnACPower
-                    if state.isLeftInCase {
+                    state.isLeftCharging = isCharging && !effectivePaused80
+                    state.isLeftPausedAt80 = effectivePaused80
+                    // IOKit does not distinguish "in case at 100%" from "out of case" when not charging;
+                    // only promote `isLeftInCase` to `true` when charging/AC/80%-held and let CBClassicPeer / BLE clear it.
+                    if state.isLeftCharging || isOnACPower || effectivePaused80 {
+                        state.isLeftInCase = true
                         state.isLeftInEar = false
                     }
-                    SharedBatteryStore.shared.saveLastBudBattery(left: pct)
+                    if persistLastKnown {
+                        SharedBatteryStore.shared.saveLastBudBattery(left: pct)
+                    }
                 } else if partID.caseInsensitiveCompare("Right") == .orderedSame {
                     foundRightAccessory = true
+                    let preservedPaused80 = !rawIsCharging && (78...82).contains(pct) && !state.isRightInEar && prevRightPaused
+                    let effectivePaused80 = isPausedAt80 || preservedPaused80
                     state.rightBattery = pct
-                    state.isRightCharging = isCharging
-                    state.isRightPausedAt80 = isPausedAt80
-                    state.isRightInCase = isCharging || isOnACPower
-                    if state.isRightInCase {
+                    state.isRightCharging = isCharging && !effectivePaused80
+                    state.isRightPausedAt80 = effectivePaused80
+                    if state.isRightCharging || isOnACPower || effectivePaused80 {
+                        state.isRightInCase = true
                         state.isRightInEar = false
                     }
-                    SharedBatteryStore.shared.saveLastBudBattery(right: pct)
+                    if persistLastKnown {
+                        SharedBatteryStore.shared.saveLastBudBattery(right: pct)
+                    }
                 } else if partID.caseInsensitiveCompare("Case") == .orderedSame
                     || category.localizedCaseInsensitiveContains("Case") {
                     foundCaseAccessory = true
+                    let preservedPaused80 = !rawIsCharging && (78...82).contains(pct) && prevCasePaused
+                    let effectivePaused80 = isPausedAt80 || preservedPaused80
                     state.caseBattery = pct
-                    state.isCaseCharging = isCharging
-                    state.isCasePausedAt80 = isPausedAt80
+                    state.isCaseCharging = isCharging && !effectivePaused80
+                    state.isCasePausedAt80 = effectivePaused80
                     state.isCaseBeaconActive = true
-                    SharedBatteryStore.shared.saveLastCaseBattery(pct)
+                    if persistLastKnown {
+                        SharedBatteryStore.shared.saveLastCaseBattery(pct)
+                    }
                 }
             }
         }
 
+        guard includeAccessories else { return false }
+
+        let foundAnyAccessory = foundLeftAccessory || foundRightAccessory || foundCaseAccessory
+
         if !foundLeftAccessory {
-            state.leftBattery = (1...100).contains(prevLeft)
+            state.leftBattery = (0...100).contains(prevLeft)
                 ? prevLeft
                 : SharedBatteryStore.shared.loadLastLeftBattery()
-            state.isLeftCharging = prevLeftChg && state.leftBattery < 100
-            state.isLeftInCase = prevLeftChg
+            state.isLeftPausedAt80 = prevLeftPaused && (78...82).contains(state.leftBattery)
+            state.isLeftCharging = prevLeftChg && state.leftBattery >= 0 && state.leftBattery < 100 && !state.isLeftPausedAt80
         }
         if !foundRightAccessory {
-            state.rightBattery = (1...100).contains(prevRight)
+            state.rightBattery = (0...100).contains(prevRight)
                 ? prevRight
                 : SharedBatteryStore.shared.loadLastRightBattery()
-            state.isRightCharging = prevRightChg && state.rightBattery < 100
-            state.isRightInCase = prevRightChg
+            state.isRightPausedAt80 = prevRightPaused && (78...82).contains(state.rightBattery)
+            state.isRightCharging = prevRightChg && state.rightBattery >= 0 && state.rightBattery < 100 && !state.isRightPausedAt80
         }
         if !foundCaseAccessory {
-            let fallbackCase = (1...100).contains(prevCase)
+            let fallbackCase = (0...100).contains(prevCase)
                 ? prevCase
                 : SharedBatteryStore.shared.loadLastCaseBattery()
             state.caseBattery = fallbackCase
-            state.isCaseCharging = prevCaseChg && fallbackCase < 100
-            state.isCaseBeaconActive = true
+            state.isCasePausedAt80 = prevCasePaused && (78...82).contains(fallbackCase)
+            state.isCaseCharging = prevCaseChg && fallbackCase >= 0 && fallbackCase < 100 && !state.isCasePausedAt80
+            if fallbackCase >= 0 {
+                state.isCaseBeaconActive = true
+            }
         }
-        state.isConnected = true
+
+        return foundAnyAccessory
     }
 }

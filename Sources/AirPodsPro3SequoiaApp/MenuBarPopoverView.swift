@@ -35,15 +35,23 @@ public struct MenuBarPopoverView: View {
                 let ringItems = manager.state.buildSequoiaWidgetRingItems().filter {
                     $0.glyph != .emptySlot && $0.glyph != .macBookPro
                 }
-                ForEach(ringItems) { item in
-                    SequoiaBatteryRingView(
-                        item: item,
-                        ringDiameter: 50,
-                        lineWidth: 4.8,
-                        showPercentageLabel: true,
-                        showSubtitle: true
-                    )
-                    .frame(maxWidth: .infinity)
+                if ringItems.isEmpty {
+                    Text("No AirPods Pro 3 Nearby")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 20)
+                } else {
+                    ForEach(ringItems) { item in
+                        SequoiaBatteryRingView(
+                            item: item,
+                            ringDiameter: 50,
+                            lineWidth: 4.8,
+                            showPercentageLabel: true,
+                            showSubtitle: true
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
                 }
             }
             // Rings bleed half a stroke above their frame while the labels carry line-height below,
@@ -58,9 +66,11 @@ public struct MenuBarPopoverView: View {
 
             // Off / Transparency / Adaptive / Noise Cancellation, through CBClassicPeer, which
             // bluetoothd owns, so handoff and Control Center keep working.
+            // Disabled while both AirPods are in the case or disconnected; enabled as soon as at least one bud is in ear.
             SequoiaListeningModeButtons(
                 listeningMode: manager.state.listeningMode,
                 allowOffMode: manager.state.allowOffListeningMode,
+                isEnabled: manager.state.canControlListeningMode,
                 onSelectMode: { mode in
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
                         manager.setListeningMode(mode)
@@ -85,31 +95,6 @@ public struct MenuBarPopoverView: View {
                     set: { systemManager.setOpenAtLogin($0) }
                 )
             )
-
-            if !systemManager.isFullDiskAccessGranted {
-                Button {
-                    systemManager.presentFullDiskAccessAlert()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "lock.shield")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.orange)
-                        Text("Grant Full Disk Access…")
-                            .font(.system(size: 11.5, weight: .medium))
-                        Spacer()
-                        Image(systemName: "arrow.up.forward")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.orange.opacity(0.12))
-                    )
-                }
-                .buttonStyle(.plain)
-            }
 
             Divider()
 
@@ -210,15 +195,18 @@ struct PrivateSystemSymbolView: View {
 public struct SequoiaListeningModeButtons: View {
     public let listeningMode: ListeningMode
     public let allowOffMode: Bool
+    public let isEnabled: Bool
     public let onSelectMode: (ListeningMode) -> Void
 
     public init(
         listeningMode: ListeningMode,
         allowOffMode: Bool = true,
+        isEnabled: Bool = true,
         onSelectMode: @escaping (ListeningMode) -> Void
     ) {
         self.listeningMode = listeningMode
         self.allowOffMode = allowOffMode
+        self.isEnabled = isEnabled
         self.onSelectMode = onSelectMode
     }
 
@@ -232,14 +220,18 @@ public struct SequoiaListeningModeButtons: View {
                 modeButton(mode)
             }
         }
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1.0 : 0.45)
         .animation(.snappy(duration: 0.22), value: allowOffMode)
+        .animation(.snappy(duration: 0.22), value: isEnabled)
         .animation(.spring(response: 0.34, dampingFraction: 0.80), value: listeningMode)
     }
 
     @ViewBuilder
     private func modeButton(_ mode: ListeningMode) -> some View {
-        let isSelected = (listeningMode == mode)
+        let isSelected = isEnabled && (listeningMode == mode)
         Button {
+            guard isEnabled else { return }
             onSelectMode(mode)
         } label: {
             VStack(spacing: 5) {
