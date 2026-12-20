@@ -2,7 +2,7 @@ import AudioToolbox
 import CoreAudio
 import Darwin
 import Foundation
-import IOBluetooth
+@preconcurrency import IOBluetooth
 
 /// Isolated hardware controller for AirPods Pro 3 (`0x2027` / `0x2028`):
 /// - Opens and strongly retains `CBL2CAPChannel` (`PSM 0x1001`) via `CBClassicPeer.openL2CAPChannel(0x1001)`.
@@ -25,12 +25,28 @@ public final class AirPodsHardwareSwitchController {
     private var readSource: DispatchSourceRead?
     private var isOpeningChannel: Bool = false
     private var lastOpenAttemptTime: Date = .distantPast
+    private var sessionGeneration: UInt64 = 0
+    private var isPerformingTakeover: Bool = false
+    private var takeoverAttempt: Int = 0
+    private var sessionKeepHeartRateOff: Bool = true
+    private var sessionAllowOffMode: Bool = true
+    private var sessionMacAddress: String = ""
+    private var rxVerifiedFrames: Int = 0
+    private var didDisruptBluetoothd: Bool = false
 
     /// The AACP channel (PSM 0x1001) is opened ONLY inside an explicit session. AirPods accept one
     /// AACP host; while we hold it, bluetoothd loses Server.AACP (handoff, audio ownership, battery,
     /// Control Center noise control). Outside a session every write is dropped, so nothing can
     /// open the channel by accident.
     public private(set) var aacpSessionEnabled: Bool = false
+
+    /// True while intentionally dropping/reconnecting Bluetooth to race `bluetoothd` for PSM 0x1001,
+    /// so disconnect notifications do not abort an in-progress takeover.
+    public var isExpectingTakeoverDisconnect: Bool { isPerformingTakeover }
+
+    public private(set) var sessionPhase: AACPSessionPhase = .inactive
+    public var onPhaseChanged: ((AACPSessionPhase) -> Void)?
+    public var onTrafficUpdated: (() -> Void)?
 
     /// Human-readable state of the AACP channel for the UI, also written to the unified log
     /// (`log show --predicate 'process == "AirPodsPro3Sequoia"'`).
@@ -40,11 +56,18 @@ public final class AirPodsHardwareSwitchController {
         NSLog("SequoiaPods AACP: %@", text)
     }
 
+    private func setPhase(_ newPhase: AACPSessionPhase) {
+        guard sessionPhase != newPhase else { return }
+        sessionPhase = newPhase
+        setStatus(newPhase.statusText)
+        onPhaseChanged?(newPhase)
+    }
+
     /// Traffic counters shown next to the status, and every non-IMU frame logged in hex.
     public private(set) var txPackets = 0
     public private(set) var rxFrames = 0
     public private(set) var rxImuFrames = 0
-    public var trafficSummary: String { "tx \(txPackets) · rx \(rxFrames) (+\(rxImuFrames) motion)" }
+    public var trafficSummary: String { "tx \(txPackets) · rx \(rxFrames)" }
     private static func hex(_ b: [UInt8], max: Int = 40) -> String {
         b.prefix(max).map { String(format: "%02x", $0) }.joined(separator: " ") + (b.count > max ? " …(\(b.count))" : "")
     }
@@ -138,21 +161,37 @@ public final class AirPodsHardwareSwitchController {
         l2capSocketFD >= 0 && retainedCBL2CAPChannel != nil
     }
 
-    public func ensureAACPChannelOpen(macAddress: String, keepHeartRateOff: Bool = true) {
+    public func ensureAACPChannelOpen(
+        macAddress: String,
+        keepHeartRateOff: Bool = true,
+        allowOffListeningMode: Bool? = nil
+    ) {
         guard aacpSessionEnabled else { return }
         if hasActiveAACPSocket || isOpeningChannel { return }
 
+        let effectiveAllowOff = allowOffListeningMode ?? sessionAllowOffMode
+
         guard let dev = device(forAddress: macAddress) else {
-            setStatus("No device for address '\(macAddress)'"); return
+            setPhase(.failed("AirPods Pro 3 not paired"))
+            return
         }
-        guard dev.isConnected() else { setStatus("AirPods not connected to this Mac"); return }
+        guard dev.isConnected() else {
+            if !isPerformingTakeover {
+                setPhase(.failed("AirPods not connected to this Mac"))
+            }
+            return
+        }
         guard let peer = classicPeer(forAddress: macAddress) else {
-            setStatus("No CBClassicPeer for the AirPods (IOBluetoothDevice.classicPeer missing)"); return
+            setPhase(.failed("CBClassicPeer unavailable"))
+            return
         }
+
         let peerState = peer.value(forKey: "state") as? Int ?? -1
-        guard Date().timeIntervalSince(lastOpenAttemptTime) >= 5.0 else { return }
+        let minCooldown: TimeInterval = isPerformingTakeover ? 0.15 : 3.0
+        guard Date().timeIntervalSince(lastOpenAttemptTime) >= minCooldown else { return }
         lastOpenAttemptTime = Date()
-        setStatus("Opening (peer state \(peerState))…")
+        let gen = sessionGeneration
+        setStatus("Opening PSM 0x1001 (peer state \(peerState))…")
 
         let getChSel = NSSelectorFromString("channelWithPSM:")
         if peer.responds(to: getChSel) {
@@ -160,7 +199,13 @@ public final class AirPodsHardwareSwitchController {
             let getChFn = unsafeBitCast(peer.method(for: getChSel), to: GetChFn.self)
             if let existing = getChFn(peer, getChSel, AirPodsPro3Hardware.aacpL2CAPPSM) as? NSObject,
                let sock = existing.value(forKey: "socketFD") as? Int32, sock >= 0 {
-                attachAndBootstrapChannel(existing, sock: sock, keepHeartRateOff: keepHeartRateOff)
+                attachAndBootstrapChannel(
+                    existing,
+                    sock: sock,
+                    keepHeartRateOff: keepHeartRateOff,
+                    allowOffListeningMode: effectiveAllowOff,
+                    generation: gen
+                )
                 return
             }
         }
@@ -170,18 +215,25 @@ public final class AirPodsHardwareSwitchController {
         let block: @convention(block) (AnyObject?, Int32) -> Void = { [weak self] ch, status in
             guard let chObj = ch as? NSObject else {
                 Task { @MainActor [weak self] in
-                    self?.isOpeningChannel = false
-                    self?.setStatus("Open failed: no channel returned (status \(status))")
+                    guard let self, self.sessionGeneration == gen else { return }
+                    self.isOpeningChannel = false
+                    self.setStatus("Open failed: no channel returned (status \(status))")
                 }
                 return
             }
             let sock = (chObj.value(forKey: "socketFD") as? Int32) ?? -1
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.sessionGeneration == gen, self.aacpSessionEnabled else { return }
                 self.isOpeningChannel = false
                 if status == 0 && sock >= 0 {
                     self.setStatus("Open (fd \(sock))")
-                    self.attachAndBootstrapChannel(chObj, sock: sock, keepHeartRateOff: keepHeartRateOff)
+                    self.attachAndBootstrapChannel(
+                        chObj,
+                        sock: sock,
+                        keepHeartRateOff: keepHeartRateOff,
+                        allowOffListeningMode: effectiveAllowOff,
+                        generation: gen
+                    )
                 } else {
                     self.setStatus("Open failed: status \(status), fd \(sock)")
                 }
@@ -197,17 +249,15 @@ public final class AirPodsHardwareSwitchController {
         let openSel = NSSelectorFromString("openL2CAPChannel:")
         if !peer.responds(to: openSel) {
             isOpeningChannel = false
-            setStatus("CBClassicPeer has no openL2CAPChannel: on this macOS")
+            setPhase(.failed("openL2CAPChannel unavailable on this macOS"))
             return
         }
-        if peer.responds(to: openSel) {
-            typealias OpenFn = @convention(c) (AnyObject, Selector, UInt16) -> Void
-            let openFn = unsafeBitCast(peer.method(for: openSel), to: OpenFn.self)
-            openFn(peer, openSel, AirPodsPro3Hardware.aacpL2CAPPSM)
-        }
+        typealias OpenFn = @convention(c) (AnyObject, Selector, UInt16) -> Void
+        let openFn = unsafeBitCast(peer.method(for: openSel), to: OpenFn.self)
+        openFn(peer, openSel, AirPodsPro3Hardware.aacpL2CAPPSM)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-            guard let self else { return }
+            guard let self, self.sessionGeneration == gen else { return }
             if self.isOpeningChannel {
                 self.isOpeningChannel = false
                 self.setStatus("Open timed out: no callback in 2.5 s")
@@ -215,10 +265,34 @@ public final class AirPodsHardwareSwitchController {
         }
     }
 
-    private func attachAndBootstrapChannel(_ chObj: NSObject, sock: Int32, keepHeartRateOff: Bool) {
+    /// Called immediately from `handleBluetoothDeviceConnected` during takeover to win the race against `bluetoothd` with 0ms polling delay.
+    public func notifyClassicDeviceConnected(macAddress: String) {
+        guard aacpSessionEnabled, isPerformingTakeover, !hasActiveAACPSocket, !isOpeningChannel else { return }
+        lastOpenAttemptTime = .distantPast
+        ensureAACPChannelOpen(
+            macAddress: macAddress.isEmpty ? sessionMacAddress : macAddress,
+            keepHeartRateOff: sessionKeepHeartRateOff,
+            allowOffListeningMode: sessionAllowOffMode
+        )
+    }
+
+    private func attachAndBootstrapChannel(
+        _ chObj: NSObject,
+        sock: Int32,
+        keepHeartRateOff: Bool,
+        allowOffListeningMode: Bool,
+        generation gen: UInt64
+    ) {
+        guard sessionGeneration == gen, aacpSessionEnabled else { return }
         self.retainedCBL2CAPChannel = chObj
         self.l2capSocketFD = sock
-        setupSocketReadSource(sock: sock)
+        self.didDisruptBluetoothd = true
+        self.isPerformingTakeover = false
+        self.rxVerifiedFrames = 0
+        setupSocketReadSource(sock: sock, generation: gen)
+        setPhase(.verifying)
+
+        let cycleMask: UInt8 = allowOffListeningMode ? 0x0F : 0x0E
 
         // Exact LibrePods initialization sequence (spaced 65ms per packet by txQueue):
         // Round 1 (closes any old CID):
@@ -231,8 +305,8 @@ public final class AirPodsHardwareSwitchController {
             AACPPacketBuilder.hostCapabilitiesPacket,      // 0x4D 0x00 0xD7
             AACPPacketBuilder.requestNotificationsPacket,  // 0x0F 0x00 FF FF FF FF
             AACPPacketBuilder.regionalHearingUnlockPacket, // 0x29 0x00 00 FF FF FF FF FF FF FF
-            AACPPacketBuilder.setAllowOffListeningMode(enabled: true),
-            AACPPacketBuilder.controlCommand(.listeningModeCycleMask, d0: 0x0F)
+            AACPPacketBuilder.setAllowOffListeningMode(enabled: allowOffListeningMode),
+            AACPPacketBuilder.controlCommand(.listeningModeCycleMask, d0: cycleMask)
         ]
         if keepHeartRateOff {
             bootstrapPackets.append(RTBuddyHeartRateMachine.hrOffPayload)
@@ -241,13 +315,36 @@ public final class AirPodsHardwareSwitchController {
         // Prepend bootstrap packets ahead of any pending user commands
         txQueue.insert(contentsOf: bootstrapPackets, at: 0)
         scheduleTxDrain()
+
+        // Verify the AirPods actually promoted us to their AACP host (vs ignoring a second CID).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self] in
+            guard let self, self.sessionGeneration == gen, self.aacpSessionEnabled else { return }
+            guard self.sessionPhase == .verifying else { return }
+            if self.rxVerifiedFrames >= 2 {
+                self.setPhase(.active)
+            } else if self.takeoverAttempt < 2 {
+                // Automatic single retry when bluetoothd won the first race.
+                self.setPhase(.takingOver("Retrying takeover (attempt 2/2)…"))
+                self.teardownSocket(reportClosure: false)
+                self.runTakeoverAttempt(
+                    macAddress: self.sessionMacAddress,
+                    keepHeartRateOff: self.sessionKeepHeartRateOff,
+                    allowOffListeningMode: self.sessionAllowOffMode,
+                    attempt: self.takeoverAttempt + 1,
+                    generation: gen
+                )
+            } else {
+                self.setPhase(.rejected("macOS bluetoothd kept AACP ownership — tap Retry"))
+            }
+        }
     }
 
-    private func setupSocketReadSource(sock: Int32) {
+    private func setupSocketReadSource(sock: Int32, generation gen: UInt64) {
         readSource?.cancel()
+        readSource = nil
         let source = DispatchSource.makeReadSource(fileDescriptor: sock, queue: .main)
         source.setEventHandler { [weak self] in
-            guard let self else { return }
+            guard let self, self.sessionGeneration == gen else { return }
             var buf = [UInt8](repeating: 0, count: 4096)
             while true {
                 let n = recv(sock, &buf, buf.count, MSG_DONTWAIT)
@@ -256,7 +353,7 @@ public final class AirPodsHardwareSwitchController {
                     self.splitAndDispatchAACPFrames(data)
                 } else {
                     if n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                        self.teardownSocket()
+                        self.teardownSocket(reportClosure: true)
                     }
                     break
                 }
@@ -267,93 +364,207 @@ public final class AirPodsHardwareSwitchController {
     }
 
     public func closeAACPChannel() {
-        teardownSocket()
+        teardownSocket(reportClosure: false)
     }
 
-    /// Start a session: take the AACP channel from bluetoothd.
-    public func beginAACPSession(macAddress: String, keepHeartRateOff: Bool = true) {
+    /// Start a session: take the AACP channel from bluetoothd using non-blocking disconnect/reconnect
+    /// so the UI stays responsive and `openL2CAPChannel(0x1001)` fires the instant ACL comes up.
+    public func beginAACPSession(
+        macAddress: String,
+        keepHeartRateOff: Bool = true,
+        allowOffListeningMode: Bool = true
+    ) {
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
         aacpSessionEnabled = true
-        lastOpenAttemptTime = .distantPast
+        sessionMacAddress = macAddress
+        sessionKeepHeartRateOff = keepHeartRateOff
+        sessionAllowOffMode = allowOffListeningMode
+        txPackets = 0
+        rxFrames = 0
+        rxImuFrames = 0
+        rxVerifiedFrames = 0
+        onTrafficUpdated?()
+        teardownSocket(reportClosure: false)
+
         guard let dev = device(forAddress: macAddress) else {
-            ensureAACPChannelOpen(macAddress: macAddress, keepHeartRateOff: keepHeartRateOff)
+            aacpSessionEnabled = false
+            setPhase(.failed("AirPods Pro 3 not paired"))
             return
         }
-        // Takeover: AirPods talk AACP to one host. With bluetoothd already holding it, a second
-        // channel only gets a one-off reply and then silence. So drop the link, bring it back, and
-        // open our channel the instant the link is up, before bluetoothd re-opens its own.
-        setStatus("Takeover: dropping the link…")
-        if dev.isConnected() { _ = dev.closeConnection() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            guard let self, self.aacpSessionEnabled else { return }
-            self.setStatus("Takeover: reconnecting…")
-            _ = dev.openConnection()
-            self.raceForChannel(macAddress: macAddress, keepHeartRateOff: keepHeartRateOff, until: Date().addingTimeInterval(8))
-        }
-    }
-
-    private func raceForChannel(macAddress: String, keepHeartRateOff: Bool, until deadline: Date) {
-        guard aacpSessionEnabled, !hasActiveAACPSocket else {
-            if hasActiveAACPSocket { checkAirPodsTalkBack() }
+        guard dev.isConnected() else {
+            aacpSessionEnabled = false
+            setPhase(.failed("Connect your AirPods Pro 3 first"))
             return
         }
-        if let dev = device(forAddress: macAddress), dev.isConnected(), !isOpeningChannel {
-            lastOpenAttemptTime = .distantPast
-            ensureAACPChannelOpen(macAddress: macAddress, keepHeartRateOff: keepHeartRateOff)
-        }
-        guard Date() < deadline else {
-            if !hasActiveAACPSocket { setStatus("Takeover failed: no channel within 8 s") }
+
+        runTakeoverAttempt(
+            macAddress: macAddress,
+            keepHeartRateOff: keepHeartRateOff,
+            allowOffListeningMode: allowOffListeningMode,
+            attempt: 1,
+            generation: gen
+        )
+    }
+
+    private func runTakeoverAttempt(
+        macAddress: String,
+        keepHeartRateOff: Bool,
+        allowOffListeningMode: Bool,
+        attempt: Int,
+        generation gen: UInt64
+    ) {
+        guard sessionGeneration == gen, aacpSessionEnabled else { return }
+        guard let dev = device(forAddress: macAddress) else {
+            setPhase(.failed("AirPods Pro 3 not found"))
             return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            self?.raceForChannel(macAddress: macAddress, keepHeartRateOff: keepHeartRateOff, until: deadline)
-        }
-    }
 
-    /// After opening, a host the AirPods accept gets a stream of status frames within seconds;
-    /// a rejected second host gets only the one handshake reply.
-    private func checkAirPodsTalkBack() {
-        let startRx = rxFrames
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-            guard let self, self.hasActiveAACPSocket else { return }
-            let got = self.rxFrames - startRx
-            self.setStatus(got > 3
-                ? "Open, AirPods are talking to us (\(got) frames)"
-                : "Open, but AirPods ignore us (\(got) frames): bluetoothd is still their host")
-        }
-    }
-
-    /// End a session with a clean break: close our channel, then drop the Mac's Bluetooth link so
-    /// bluetoothd's half-broken AACP state is discarded. With `reconnect`, open a fresh link after
-    /// a pause so bluetoothd rebuilds its own AACP session (handoff, battery, noise control).
-    /// Without it the AirPods are left free for the iPhone/iPad.
-    public func endAACPSession(macAddress: String, reconnect: Bool) {
-        aacpSessionEnabled = false
+        takeoverAttempt = attempt
+        didDisruptBluetoothd = true
+        isPerformingTakeover = true
         isOpeningChannel = false
-        if l2capSocketFD >= 0 {
-            Darwin.close(l2capSocketFD)
-        }
-        teardownSocket()
-        guard let dev = device(forAddress: macAddress) else { return }
-        if dev.isConnected() {
-            _ = dev.closeConnection()
-        }
-        if reconnect {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                if !dev.isConnected() {
+        lastOpenAttemptTime = .distantPast
+        setPhase(.takingOver(attempt > 1 ? "Retrying takeover (2/2): resetting link…" : "Resetting Bluetooth link…"))
+
+        // Close connection off the main thread so AppKit/SwiftUI never freezes.
+        DispatchQueue.global(qos: .userInitiated).async {
+            if dev.isConnected() {
+                _ = dev.closeConnection()
+            }
+            // Wait up to 1.8s for ACL to cleanly drop, then let buds clear old CID for 350ms.
+            let dropDeadline = Date().addingTimeInterval(1.8)
+            while dev.isConnected() && Date() < dropDeadline {
+                usleep(40_000)
+            }
+            usleep(350_000)
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.sessionGeneration == gen, self.aacpSessionEnabled else { return }
+                self.setPhase(.takingOver("Reconnecting & racing bluetoothd…"))
+
+                // Open ACL connection asynchronously on a background thread so our 15ms race loop
+                // AND `handleBluetoothDeviceConnected` can open PSM 0x1001 the instant ACL is up!
+                DispatchQueue.global(qos: .userInitiated).async {
                     _ = dev.openConnection()
                 }
+
+                self.raceForChannel(
+                    macAddress: macAddress,
+                    keepHeartRateOff: keepHeartRateOff,
+                    allowOffListeningMode: allowOffListeningMode,
+                    until: Date().addingTimeInterval(8.0),
+                    generation: gen
+                )
             }
         }
     }
 
-    private func teardownSocket() {
-        if l2capSocketFD >= 0 { setStatus(aacpSessionEnabled ? "Channel closed by AirPods/bluetoothd" : "Closed") }
+    private func raceForChannel(
+        macAddress: String,
+        keepHeartRateOff: Bool,
+        allowOffListeningMode: Bool,
+        until deadline: Date,
+        generation gen: UInt64
+    ) {
+        guard sessionGeneration == gen, aacpSessionEnabled else { return }
+        if hasActiveAACPSocket {
+            isPerformingTakeover = false
+            return
+        }
+        if let dev = device(forAddress: macAddress), dev.isConnected(), !isOpeningChannel {
+            ensureAACPChannelOpen(
+                macAddress: macAddress,
+                keepHeartRateOff: keepHeartRateOff,
+                allowOffListeningMode: allowOffListeningMode
+            )
+        }
+        guard Date() < deadline else {
+            isPerformingTakeover = false
+            if !hasActiveAACPSocket {
+                setPhase(.failed("Takeover timed out — AirPods did not reconnect"))
+            }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
+            self?.raceForChannel(
+                macAddress: macAddress,
+                keepHeartRateOff: keepHeartRateOff,
+                allowOffListeningMode: allowOffListeningMode,
+                until: deadline,
+                generation: gen
+            )
+        }
+    }
+
+    /// End a session with a clean break: cancel read source, release `CBL2CAPChannel` cleanly (no FD double-close),
+    /// then drop the Mac's Bluetooth link off-main so bluetoothd rebuilds its native AACP session cleanly.
+    public func endAACPSession(macAddress: String, reconnect: Bool, flushDelay: TimeInterval = 0) {
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
+        isPerformingTakeover = false
+        isOpeningChannel = false
+        let shouldResetBluetoothLink = didDisruptBluetoothd
+        didDisruptBluetoothd = false
+
+        let finalize: () -> Void = { [weak self] in
+            guard let self, self.sessionGeneration == gen else { return }
+            self.aacpSessionEnabled = false
+            self.teardownSocket(reportClosure: false)
+            self.setPhase(.inactive)
+            guard shouldResetBluetoothLink, let dev = self.device(forAddress: macAddress) else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                if dev.isConnected() {
+                    _ = dev.closeConnection()
+                }
+                guard reconnect else { return }
+                usleep(2_000_000)
+                DispatchQueue.main.async { [weak self] in
+                    // Do not reconnect if the user already started a new session in the meantime.
+                    guard let self, self.sessionGeneration == gen else { return }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        if !dev.isConnected() {
+                            _ = dev.openConnection()
+                        }
+                    }
+                }
+            }
+        }
+
+        if flushDelay > 0 && hasActiveAACPSocket {
+            DispatchQueue.main.asyncAfter(deadline: .now() + flushDelay) {
+                finalize()
+            }
+        } else {
+            finalize()
+        }
+    }
+
+    private func teardownSocket(reportClosure: Bool) {
+        // 1. Always cancel DispatchSourceRead BEFORE releasing the channel/FD!
         readSource?.cancel()
         readSource = nil
-        l2capSocketFD = -1
-        retainedCBL2CAPChannel = nil
         txQueue.removeAll()
         txDrainScheduled = false
+
+        let hadChannel = (l2capSocketFD >= 0 || retainedCBL2CAPChannel != nil)
+        l2capSocketFD = -1
+
+        // 2. Ask CBClassicPeer to unregister the L2CAP channel if supported, then release CBL2CAPChannel
+        //    so its own dealloc closes the underlying socketFD cleanly (never Darwin.close a CBL2CAPChannel FD).
+        if let ch = retainedCBL2CAPChannel {
+            if let peer = classicPeer(forAddress: sessionMacAddress) {
+                let closeSel = NSSelectorFromString("closeL2CAPChannel:")
+                if peer.responds(to: closeSel) {
+                    peer.perform(closeSel, with: ch)
+                }
+            }
+            retainedCBL2CAPChannel = nil
+        }
+
+        if reportClosure && hadChannel && aacpSessionEnabled && !isPerformingTakeover {
+            setPhase(.failed("AACP channel closed by AirPods/bluetoothd"))
+        }
     }
 
     private func splitAndDispatchAACPFrames(_ buffer: Data) {
@@ -366,6 +577,7 @@ public final class AirPodsHardwareSwitchController {
 
         if bytes.count >= 9 && bytes[0] == 0x01 && bytes[1] == 0x00 && bytes[2] == 0x04 && bytes[3] == 0x00 {
             rxFrames += 1
+            onTrafficUpdated?()
             NSLog("SequoiaPods AACP RX(01): %@", Self.hex(bytes))
             onAACPPacketReceived?(buffer)
         }
@@ -385,15 +597,27 @@ public final class AirPodsHardwareSwitchController {
             let start = starts[idx]
             let end = (idx + 1 < starts.count) ? starts[idx + 1] : bytes.count
             guard end - start >= 6 else { continue }
-            if bytes[start + 4] == 0x17 && bytes[start + 5] == 0x00 {
+            let opcodeLo = bytes[start + 4]
+            let opcodeHi = bytes[start + 5]
+            if opcodeLo == 0x17 && opcodeHi == 0x00 {
                 let sliceBytes = Array(bytes[start..<end])
                 if AACPPacketParser.parseRTBuddyServiceAck(from: sliceBytes) == nil {
                     continue
                 }
             }
             let slice = Data(bytes[start..<end])
-            if bytes[start + 4] == 0x17 { rxImuFrames += 1 } else {
+            if opcodeLo == 0x17 {
+                rxImuFrames += 1
+            } else {
                 rxFrames += 1
+                // Real post-handshake AACP frames (`0x04` battery, `0x06` ear detection, `0x09` control,
+                // `0x1D` proximity, `0x33` connected devices, `0x4B` ducking, etc.) prove the AirPods
+                // accepted SequoiaPods as their active AACP host!
+                rxVerifiedFrames += 1
+                if sessionPhase == .verifying && rxVerifiedFrames >= 2 {
+                    setPhase(.active)
+                }
+                onTrafficUpdated?()
                 NSLog("SequoiaPods AACP RX: %@", Self.hex(Array(bytes[start..<end])))
             }
             onAACPPacketReceived?(slice)
@@ -436,23 +660,25 @@ public final class AirPodsHardwareSwitchController {
     private func scheduleTxDrain() {
         guard !txDrainScheduled, !txQueue.isEmpty, l2capSocketFD >= 0 else { return }
         txDrainScheduled = true
+        let gen = sessionGeneration
 
         let packet = txQueue.removeFirst()
         let written = packet.withUnsafeBytes { ptr in
             write(l2capSocketFD, ptr.baseAddress, ptr.count)
         }
         txPackets += 1
+        onTrafficUpdated?()
         NSLog("SequoiaPods AACP TX(%ld): %@", written, Self.hex([UInt8](packet)))
 
         if written <= 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
-            teardownSocket()
+            teardownSocket(reportClosure: true)
             return
         }
 
         // Wait 65ms before writing the next packet so bluetoothd's Server.PipeMgr
         // flushes each packet as its own distinct L2CAP PDU!
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.065) { [weak self] in
-            guard let self else { return }
+            guard let self, self.sessionGeneration == gen else { return }
             self.txDrainScheduled = false
             if !self.txQueue.isEmpty && self.l2capSocketFD >= 0 {
                 self.scheduleTxDrain()

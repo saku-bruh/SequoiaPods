@@ -103,6 +103,174 @@ public struct MainDashboardView: View {
                     }
                 }
 
+                // Adaptive Audio & Advanced H2 DSP Controls (Optional AACP Takeover)
+                compactSection("Adaptive Audio & Advanced (AACP)") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Advanced DSP Session")
+                                    .font(.system(size: 12, weight: .medium))
+                                Text("Takes over AACP from macOS (~2s reconnect). Handoff & Control Center pause while on.")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { manager.advancedSessionActive },
+                                set: { enabled in
+                                    if enabled {
+                                        manager.startAdvancedSession()
+                                    } else {
+                                        manager.endAdvancedSession(reconnect: true)
+                                    }
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .labelsHidden()
+                            .disabled(!manager.advancedSessionActive && !manager.state.isConnected)
+                        }
+
+                        // Live Honest Session Status Pill
+                        HStack(spacing: 6) {
+                            aacpStatusIndicator
+                            Text(manager.aacpSessionPhase.statusText)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(aacpStatusColor)
+                                .lineLimit(2)
+
+                            Spacer()
+
+                            if manager.aacpSessionPhase.isActive && !manager.aacpTrafficSummary.isEmpty {
+                                Text(manager.aacpTrafficSummary)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            } else if case .rejected = manager.aacpSessionPhase {
+                                Button("Retry") {
+                                    manager.retryAdvancedSession()
+                                }
+                                .controlSize(.small)
+                            } else if case .failed = manager.aacpSessionPhase {
+                                Button("Retry") {
+                                    manager.retryAdvancedSession()
+                                }
+                                .controlSize(.small)
+                                .disabled(!manager.state.isConnected)
+                            }
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Color.primary.opacity(0.05))
+                        )
+
+                        if manager.aacpSessionPhase.isActive {
+                            Divider()
+
+                            // Adaptive Audio Strength Slider (0% = More Noise, 100% = Less Noise)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("Adaptive Audio")
+                                        .font(.system(size: 12, weight: .medium))
+                                    Spacer()
+                                    if manager.state.listeningMode != .adaptive && manager.state.canControlListeningMode {
+                                        Button("Switch to Adaptive") {
+                                            manager.setListeningMode(.adaptive)
+                                        }
+                                        .controlSize(.mini)
+                                    }
+                                    Text("\(manager.state.adaptiveNoiseStrength)%")
+                                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(manager.state.adaptiveNoiseStrength) },
+                                        set: { manager.setAdaptiveNoiseStrength(Int($0.rounded())) }
+                                    ),
+                                    in: 0...100,
+                                    step: 1
+                                )
+                                .controlSize(.small)
+
+                                HStack {
+                                    Text("More Noise")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("Less Noise")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            Divider()
+
+                            HStack {
+                                Text("Conversational Awareness")
+                                    .font(.system(size: 12))
+                                if manager.state.isConversationDuckingActive {
+                                    Text("Ducking")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(Color(nsColor: .systemGreen))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(Color(nsColor: .systemGreen).opacity(0.15)))
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { manager.state.conversationalAwarenessEnabled },
+                                    set: { manager.setConversationalAwareness($0) }
+                                ))
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .labelsHidden()
+                            }
+
+                            Divider()
+
+                            settingToggleRow(
+                                "Personalized Volume",
+                                isOn: Binding(
+                                    get: { manager.state.personalizedVolumeEnabled },
+                                    set: { manager.setPersonalizedVolume($0) }
+                                )
+                            )
+
+                            Divider()
+
+                            HStack {
+                                Text("Heart Rate Monitor")
+                                    .font(.system(size: 12))
+                                if manager.state.heartRateMonitoringEnabled,
+                                   let hr = manager.state.latestHeartRate {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "heart.fill")
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(Color(nsColor: .systemRed))
+                                        Text("\(hr.bpm) BPM")
+                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Color(nsColor: .systemRed).opacity(0.14)))
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { manager.state.heartRateMonitoringEnabled },
+                                    set: { manager.setHeartRateMonitoring($0) }
+                                ))
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .labelsHidden()
+                            }
+                        }
+                    }
+                }
+
                 // Detection & Routing Section
                 compactSection("Detection & Connection") {
                     VStack(alignment: .leading, spacing: 10) {
@@ -237,10 +405,38 @@ public struct MainDashboardView: View {
             }
             .padding(14)
         }
-        .frame(width: 440, height: 520)
+        .frame(width: 440, height: 580)
         .onAppear {
             manager.pollLiveHardwareState()
             systemManager.refreshStatus()
+        }
+    }
+
+    @ViewBuilder
+    private var aacpStatusIndicator: some View {
+        switch manager.aacpSessionPhase {
+        case .takingOver, .verifying:
+            ProgressView()
+                .controlSize(.mini)
+                .scaleEffect(0.75)
+                .frame(width: 10, height: 10)
+        default:
+            Circle()
+                .fill(aacpStatusColor)
+                .frame(width: 7, height: 7)
+        }
+    }
+
+    private var aacpStatusColor: Color {
+        switch manager.aacpSessionPhase {
+        case .inactive:
+            return .secondary
+        case .takingOver, .verifying:
+            return Color(nsColor: .systemOrange)
+        case .active:
+            return Color(nsColor: .systemGreen)
+        case .rejected, .failed:
+            return Color(nsColor: .systemRed)
         }
     }
 

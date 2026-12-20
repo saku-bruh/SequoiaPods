@@ -273,6 +273,46 @@ public enum WidgetBackgroundStyle: String, Codable, CaseIterable, Sendable {
     case amoledBlack = "AMOLED Black"
 }
 
+/// Live state of the optional AACP (`L2CAP PSM 0x1001`) takeover session used for
+/// H2 DSP controls that macOS Sequoia does not expose on `CBClassicPeer`
+/// (`0x2E` Adaptive Audio strength, `0x28` Conversational Awareness, `0x26` Personalized Volume, `0x13` Heart Rate).
+public enum AACPSessionPhase: Equatable, Sendable {
+    case inactive
+    case takingOver(String)
+    case verifying
+    case active
+    case rejected(String)
+    case failed(String)
+
+    public var isInFlight: Bool {
+        switch self {
+        case .takingOver, .verifying: return true
+        default: return false
+        }
+    }
+
+    public var isActive: Bool {
+        self == .active
+    }
+
+    public var statusText: String {
+        switch self {
+        case .inactive:
+            return "Off · macOS Handoff & Control Center active"
+        case .takingOver(let detail):
+            return detail
+        case .verifying:
+            return "Verifying H2 DSP response…"
+        case .active:
+            return "Connected to AirPods H2 DSP"
+        case .rejected(let detail):
+            return detail
+        case .failed(let detail):
+            return detail
+        }
+    }
+}
+
 public struct AirPodsPro3State: Codable, Sendable, Equatable {
     public var deviceName: String
     public var macAddress: String

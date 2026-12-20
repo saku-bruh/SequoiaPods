@@ -297,6 +297,19 @@ struct AirPodsPro3ProtocolRunner {
         check(updates[0].isLidOpen == false && updates[0].bothInCase == true, "LidClosed + P InCase must decode isLidOpen=false and bothInCase=true")
         check(updates[1].isLidOpen == true && updates[1].bothInCase == false, "No LidClosed + P InEar S InCase must decode isLidOpen=true and bothInCase=false")
 
+        // 15. Test AACP Session Phase & 0x2E Adaptive Audio Round-Trip Parsing
+        check(AACPSessionPhase.inactive.isActive == false && AACPSessionPhase.inactive.isInFlight == false, "Inactive phase flags")
+        check(AACPSessionPhase.takingOver("Reconnecting…").isInFlight == true && AACPSessionPhase.takingOver("Reconnecting…").isActive == false, "TakingOver phase flags")
+        check(AACPSessionPhase.verifying.isInFlight == true && AACPSessionPhase.verifying.isActive == false, "Verifying phase flags")
+        check(AACPSessionPhase.active.isActive == true && AACPSessionPhase.active.isInFlight == false, "Active phase flags")
+        check(AACPSessionPhase.rejected("ignored").isActive == false && AACPSessionPhase.rejected("ignored").isInFlight == false, "Rejected phase flags")
+        let adaptive75Frame = AACPPacketBuilder.setAdaptiveANCStrength(75)
+        if case .controlCommandUpdate(let id, let vals)? = AACPPacketParser.parse(adaptive75Frame) {
+            check(id == .autoANCStrength && vals.first == 25, "75% UI Adaptive must encode/parse as wire byte 25 (100 - 75)")
+        } else {
+            check(false, "Failed to parse 0x2E Adaptive Audio frame")
+        }
+
         print("ALL \(passed) SEQUOIAPODS TELEMETRY, IN-EAR, OPTIMIZED CHARGING & ACCENT COLOR CHECKS PASSED.")
     }
 }

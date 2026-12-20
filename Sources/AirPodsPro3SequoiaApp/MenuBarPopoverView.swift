@@ -28,6 +28,18 @@ public struct MenuBarPopoverView: View {
                 }
 
                 Spacer()
+
+                if manager.aacpSessionPhase.isActive {
+                    Text("AACP")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color(nsColor: .systemGreen))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(Color(nsColor: .systemGreen).opacity(0.16))
+                        )
+                }
             }
 
             // Centered AirPods & Case Battery Rings Strip
@@ -77,6 +89,47 @@ public struct MenuBarPopoverView: View {
                     }
                 }
             )
+
+            // Quick Adaptive Audio strength slider shown right in the popover ONLY while
+            // an Advanced AACP session is confirmed active and Adaptive mode is selected.
+            if manager.aacpSessionPhase.isActive
+                && manager.state.listeningMode == .adaptive
+                && manager.state.canControlListeningMode {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("Adaptive Audio")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Spacer()
+                        Text("\(manager.state.adaptiveNoiseStrength)%")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(manager.state.adaptiveNoiseStrength) },
+                            set: { manager.setAdaptiveNoiseStrength(Int($0.rounded())) }
+                        ),
+                        in: 0...100,
+                        step: 1
+                    )
+                    .controlSize(.small)
+                    HStack {
+                        Text("More Noise")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("Less Noise")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.primary.opacity(0.05))
+                )
+            }
 
             SequoiaVolumeSlider()
 

@@ -43,10 +43,11 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     @Published public var lastDetectedHeadGesture: HeadGestureType?
     @Published public var lastStemPress: (type: StemPressType, side: EarSide)?
     @Published public var connectionStatusDescription: String = "Connected"
-    /// True while SequoiaPods holds the AirPods' AACP channel (Advanced controls). Handoff to the
-    /// iPhone/iPad and Control Center's noise control don't work during it.
+    /// True while SequoiaPods holds (or is taking over) the AirPods' AACP channel (Advanced controls).
+    /// Handoff to iPhone/iPad and Control Center noise control pause while this session is active.
     @Published public private(set) var advancedSessionActive: Bool = false
-    @Published public private(set) var applyingAdaptiveStrength: Bool = false
+    @Published public private(set) var aacpSessionPhase: AACPSessionPhase = .inactive
+    @Published public private(set) var aacpTrafficSummary: String = ""
 
     // Bluetooth & Sensor Handles
     private var aacpChannel: IOBluetoothL2CAPChannel?
@@ -65,6 +66,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     private var lastWidgetReloadSignature: String = ""
     private var hasReceivedLiveL2CAPBattery: Bool = false
     private var lastBLELidClosedTime: Date = .distantPast
+    private var pendingAdaptivePersistWorkItem: DispatchWorkItem?
     private var blePeekCentral: CBCentralManager?
     private var lastBLEPeekTime: Date = .distantPast
     private var logStreamProcess: Process?
@@ -103,7 +105,11 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.stopBluetoothdLogStream()
+                guard let self else { return }
+                if self.advancedSessionActive {
+                    self.endAdvancedSession(reconnect: true)
+                }
+                self.stopBluetoothdLogStream()
             }
         }
 
@@ -146,6 +152,18 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     public func startMonitoring() {
         AirPodsHardwareSwitchController.shared.onAACPPacketReceived = { [weak self] frame in
             self?.handleIncomingL2CAPData(frame)
+        }
+        AirPodsHardwareSwitchController.shared.onPhaseChanged = { [weak self] phase in
+            guard let self else { return }
+            self.aacpSessionPhase = phase
+            self.advancedSessionActive = (phase != .inactive)
+            if !phase.isActive && self.state.heartRateMonitoringEnabled {
+                self.state.heartRateMonitoringEnabled = false
+                self.state.latestHeartRate = nil
+            }
+        }
+        AirPodsHardwareSwitchController.shared.onTrafficUpdated = { [weak self] in
+            self?.aacpTrafficSummary = AirPodsHardwareSwitchController.shared.trafficSummary
         }
 
         // 1. Register for Classic Bluetooth connections (hopped safely to MainActor)
@@ -256,6 +274,10 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                 macAddress: addr.isEmpty ? self.state.macAddress : addr,
                 deviceName: name.isEmpty ? self.state.deviceName : name
             )
+            // If an AACP takeover is racing bluetoothd, open PSM 0x1001 with 0ms latency right on connect!
+            AirPodsHardwareSwitchController.shared.notifyClassicDeviceConnected(
+                macAddress: addr.isEmpty ? self.state.macAddress : addr
+            )
             self.pollLiveHardwareState()
         }
     }
@@ -282,6 +304,13 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     ) {
         Task { @MainActor [weak self] in
             guard let self else { return }
+            // Do not cancel an intentional disconnect performed while racing bluetoothd for AACP.
+            if AirPodsHardwareSwitchController.shared.isExpectingTakeoverDisconnect {
+                return
+            }
+            if self.advancedSessionActive {
+                self.endAdvancedSession(reconnect: false)
+            }
             self.hasReceivedLiveL2CAPBattery = false
             self.state.isConnected = false
             self.state.isCaseLidOpen = false
@@ -297,6 +326,10 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     // MARK: - Live `CBClassicPeer` & `IOPowerSources` Synchronization
 
     public func pollLiveHardwareState() {
+        // Avoid flickering to Disconnected during the intentional 1.5s reconnect of an AACP takeover.
+        if AirPodsHardwareSwitchController.shared.isExpectingTakeoverDisconnect {
+            return
+        }
         let before = state
         let wasConnected = state.isConnected
         let wasBothInCase = state.areBothBudsInCase
@@ -674,15 +707,26 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     public func setAdaptiveNoiseStrength(_ strength: Int) {
-        state.adaptiveNoiseStrength = max(0, min(100, strength))
+        guard aacpSessionPhase.isActive else { return }
+        let clamped = max(0, min(100, strength))
+        guard clamped != state.adaptiveNoiseStrength else { return }
+        lastUserModeChangeTime = Date()
+        state.adaptiveNoiseStrength = clamped
         sendAACPFrame(
-            AACPPacketBuilder.setAdaptiveANCStrength(state.adaptiveNoiseStrength),
-            summary: "Adaptive Noise Strength → \(state.adaptiveNoiseStrength)%"
+            AACPPacketBuilder.setAdaptiveANCStrength(clamped),
+            summary: "Adaptive Noise Strength → \(clamped)%"
         )
-        persistAndReloadWidgets()
+        // Debounce disk persistence while dragging the slider so 0x2E stays fluid at 60fps.
+        pendingAdaptivePersistWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.persistAndReloadWidgets()
+        }
+        pendingAdaptivePersistWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: workItem)
     }
 
     public func setConversationalAwareness(_ enabled: Bool) {
+        guard aacpSessionPhase.isActive else { return }
         state.conversationalAwarenessEnabled = enabled
         sendAACPFrame(
             AACPPacketBuilder.setConversationalAwareness(enabled: enabled),
@@ -692,6 +736,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     public func setPersonalizedVolume(_ enabled: Bool) {
+        guard aacpSessionPhase.isActive else { return }
         state.personalizedVolumeEnabled = enabled
         sendAACPFrame(
             AACPPacketBuilder.setPersonalizedVolume(enabled: enabled),
@@ -701,6 +746,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     public func setSleepDetection(_ enabled: Bool) {
+        guard aacpSessionPhase.isActive else { return }
         state.sleepDetectionEnabled = enabled
         sendAACPFrame(
             AACPPacketBuilder.setSleepDetection(enabled: enabled),
@@ -709,66 +755,49 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         persistAndReloadWidgets()
     }
 
-    // MARK: - Heart Rate Monitoring (OFF by default, strictly stopped when toggled OFF)
-
     // MARK: - Advanced (AACP) Session
 
     public func startAdvancedSession() {
-        guard !advancedSessionActive else { return }
+        guard !aacpSessionPhase.isInFlight && !aacpSessionPhase.isActive else { return }
         advancedSessionActive = true
         AirPodsHardwareSwitchController.shared.beginAACPSession(
             macAddress: state.macAddress,
-            keepHeartRateOff: !state.heartRateMonitoringEnabled
+            keepHeartRateOff: !state.heartRateMonitoringEnabled,
+            allowOffListeningMode: state.allowOffListeningMode
         )
     }
 
-    /// `reconnect: true` keeps the AirPods on the Mac with a fresh bluetoothd session;
-    /// `false` releases them so the iPhone/iPad can take them.
+    public func retryAdvancedSession() {
+        guard !aacpSessionPhase.isInFlight else { return }
+        advancedSessionActive = true
+        AirPodsHardwareSwitchController.shared.beginAACPSession(
+            macAddress: state.macAddress,
+            keepHeartRateOff: !state.heartRateMonitoringEnabled,
+            allowOffListeningMode: state.allowOffListeningMode
+        )
+    }
+
+    /// `reconnect: true` drops and rebuilds Classic Bluetooth so macOS `bluetoothd` restores native
+    /// Handoff, battery, and Control Center noise control cleanly; `false` tears down without reconnecting.
     public func endAdvancedSession(reconnect: Bool) {
-        guard advancedSessionActive else { return }
-        if state.heartRateMonitoringEnabled {
+        let needsHRMFlush = state.heartRateMonitoringEnabled
+        if needsHRMFlush {
             stopHeartRateSession()
         }
         advancedSessionActive = false
-        AirPodsHardwareSwitchController.shared.endAACPSession(macAddress: state.macAddress, reconnect: reconnect)
+        aacpSessionPhase = .inactive
+        aacpTrafficSummary = ""
+        AirPodsHardwareSwitchController.shared.endAACPSession(
+            macAddress: state.macAddress,
+            reconnect: reconnect,
+            flushDelay: needsHRMFlush ? 0.18 : 0
+        )
         persistAndReloadWidgets()
     }
 
-    /// Set the adaptive strength without staying in a session: open the channel, send 0x2E,
-    /// then end with a reconnect. Whether the buds keep the value afterwards is untested.
-    public func applyAdaptiveStrengthBriefly(_ strength: Int) {
-        if advancedSessionActive {
-            setAdaptiveNoiseStrength(strength)
-            return
-        }
-        guard !applyingAdaptiveStrength else { return }
-        applyingAdaptiveStrength = true
-        startAdvancedSession()
-        let deadline = Date().addingTimeInterval(5)
-        func waitForChannel() {
-            if AirPodsHardwareSwitchController.shared.hasActiveAACPSocket {
-                // Let the bootstrap packets (about 10 x 65 ms) drain first.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
-                    guard let self else { return }
-                    self.setAdaptiveNoiseStrength(strength)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                        self?.endAdvancedSession(reconnect: true)
-                        self?.applyingAdaptiveStrength = false
-                    }
-                }
-            } else if Date() < deadline {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { waitForChannel() }
-            } else {
-                self.endAdvancedSession(reconnect: true)
-                self.applyingAdaptiveStrength = false
-            }
-        }
-        waitForChannel()
-    }
-
     public func setHeartRateMonitoring(_ enabled: Bool) {
-        // Heart rate streams over the AACP channel, so it only exists inside a session.
-        guard !enabled || advancedSessionActive else { return }
+        // Heart rate streams over the AACP channel, so it only exists inside a verified active session.
+        guard !enabled || aacpSessionPhase.isActive else { return }
         state.heartRateMonitoringEnabled = enabled
         if enabled {
             startHeartRateSession()
@@ -956,7 +985,8 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             guard let first = values.first else { break }
             switch cmdID {
             case .listeningMode:
-                if let mode = ListeningMode(rawValue: first) {
+                if Date().timeIntervalSince(lastUserModeChangeTime) >= 1.0,
+                   let mode = ListeningMode(rawValue: first) {
                     state.listeningMode = mode
                 }
             case .autoANCStrength:
