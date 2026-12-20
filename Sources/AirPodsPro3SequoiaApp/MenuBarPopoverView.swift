@@ -180,7 +180,7 @@ public struct MenuBarPopoverView: View {
                         }
                     )
                     .disabled(!manager.state.canControlListeningMode)
-                    .opacity(manager.state.canControlListeningMode ? (manager.state.listeningMode == .adaptive ? 1.0 : 0.65) : 0.40)
+                    .opacity(manager.state.canControlListeningMode ? 1.0 : 0.40)
                 }
             }
             .padding(.horizontal, 10)
