@@ -192,10 +192,12 @@ public struct MainDashboardView: View {
                                 SequoiaAdaptiveSlider(
                                     ancStrength: manager.state.adaptiveNoiseStrength,
                                     showHeader: false,
+                                    isGreyedOut: !manager.state.canControlListeningMode || manager.state.listeningMode != .adaptive,
                                     onChange: { strength, immediate in
                                         manager.setAdaptiveNoiseStrength(strength, immediate: immediate)
                                     }
                                 )
+                                .disabled(!manager.state.canControlListeningMode)
                             }
 
                             Divider()

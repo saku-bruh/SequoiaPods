@@ -170,17 +170,18 @@ public struct MenuBarPopoverView: View {
                     .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring)
                 }
 
-                if manager.aacpSessionPhase.isActive {
+                if manager.aacpSessionPhase.isActive
+                    && manager.state.listeningMode == .adaptive
+                    && manager.state.canControlListeningMode {
                     Divider()
                     SequoiaAdaptiveSlider(
                         ancStrength: manager.state.adaptiveNoiseStrength,
                         showHeader: false,
+                        isGreyedOut: false,
                         onChange: { strength, immediate in
                             manager.setAdaptiveNoiseStrength(strength, immediate: immediate)
                         }
                     )
-                    .disabled(!manager.state.canControlListeningMode)
-                    .opacity(manager.state.canControlListeningMode ? 1.0 : 0.40)
                 }
             }
             .padding(.horizontal, 10)
@@ -189,7 +190,6 @@ public struct MenuBarPopoverView: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.primary.opacity(0.05))
             )
-            .animation(.snappy(duration: 0.22), value: manager.aacpSessionPhase)
 
             cleanToggleRow(
                 title: "Noise Cancellation with One AirPod",
@@ -647,8 +647,10 @@ public struct SequoiaVolumeSlider: View {
 public struct SequoiaAdaptiveSlider: View {
     public let ancStrength: Int
     public let showHeader: Bool
+    public let isGreyedOut: Bool
     public let onChange: (Int, Bool) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var localStrength: Double? = nil
     @State private var isDragging: Bool = false
     @State private var lastHapticDetent: Int? = nil
@@ -656,11 +658,28 @@ public struct SequoiaAdaptiveSlider: View {
     public init(
         ancStrength: Int,
         showHeader: Bool = true,
+        isGreyedOut: Bool = false,
         onChange: @escaping (Int, Bool) -> Void
     ) {
         self.ancStrength = ancStrength
         self.showHeader = showHeader
+        self.isGreyedOut = isGreyedOut
         self.onChange = onChange
+    }
+
+    /// Solid, 100% opaque thumb color so the track never bleeds through even when greyed out.
+    private var thumbFillColor: Color {
+        if isGreyedOut {
+            return colorScheme == .dark ? Color(white: 0.56) : Color(white: 0.82)
+        }
+        return Color.white
+    }
+
+    private func iconColor(isActive: Bool) -> Color {
+        if isGreyedOut {
+            return Color.secondary.opacity(0.55)
+        }
+        return isActive ? Color.primary : Color.secondary
     }
 
     /// Visual position `0...100`: `0` = More Noise (left), `50` = Default (center), `100` = Less Noise (right).
@@ -722,7 +741,7 @@ public struct SequoiaAdaptiveSlider: View {
                     selectPreset(0)
                 } label: {
                     PrivateSystemSymbolView(name: "person.and.background.dotted", size: 13.5)
-                        .foregroundStyle(displayedStrength <= 2 ? Color.primary : Color.secondary)
+                        .foregroundStyle(iconColor(isActive: displayedStrength <= 2))
                         .frame(width: 16, height: 16)
                 }
                 .buttonStyle(.plain)
@@ -741,35 +760,35 @@ public struct SequoiaAdaptiveSlider: View {
                     ZStack(alignment: .leading) {
                         // Base capsule track
                         Capsule()
-                            .fill(Color.primary.opacity(0.15))
+                            .fill(Color.primary.opacity(isGreyedOut ? 0.11 : 0.15))
                             .frame(width: usableWidth, height: 4.5)
                             .position(x: geo.size.width / 2, y: geo.size.height / 2)
 
                         // Subtle 3-point detents: More Noise (0), Default (50), Less Noise (100)
                         ForEach([0.0, 0.5, 1.0], id: \.self) { tick in
                             Capsule()
-                                .fill(Color.primary.opacity(tick == 0.5 ? 0.35 : 0.22))
+                                .fill(Color.primary.opacity(isGreyedOut ? (tick == 0.5 ? 0.22 : 0.14) : (tick == 0.5 ? 0.35 : 0.22)))
                                 .frame(width: 2, height: tick == 0.5 ? 10 : 8)
                                 .position(x: thumbRadius + usableWidth * CGFloat(tick), y: geo.size.height / 2)
                         }
 
-                        // Bidirectional accent highlight from Default center to thumb
+                        // Bidirectional highlight from Default center to thumb (muted grey when greyed out)
                         if fillWidth > 1 {
                             Capsule()
-                                .fill(Color.accentColor)
+                                .fill(isGreyedOut ? Color.primary.opacity(0.24) : Color.accentColor)
                                 .frame(width: fillWidth, height: 4.5)
                                 .position(x: fillMinX + fillWidth / 2, y: geo.size.height / 2)
                         }
 
-                        // Smooth circular thumb
+                        // Smooth circular thumb (always 100% opaque so track never bleeds through)
                         Circle()
-                            .fill(Color.white)
+                            .fill(thumbFillColor)
                             .frame(width: thumbDiameter, height: thumbDiameter)
                             .overlay(
                                 Circle()
-                                    .stroke(Color.black.opacity(0.12), lineWidth: 0.5)
+                                    .stroke(Color.black.opacity(isGreyedOut ? 0.18 : 0.12), lineWidth: 0.5)
                             )
-                            .shadow(color: .black.opacity(0.28), radius: 2, y: 1)
+                            .shadow(color: .black.opacity(isGreyedOut ? 0.18 : 0.28), radius: 2, y: 1)
                             .position(x: thumbX, y: geo.size.height / 2)
                     }
                     .contentShape(Rectangle())
@@ -817,7 +836,7 @@ public struct SequoiaAdaptiveSlider: View {
                     selectPreset(100)
                 } label: {
                     PrivateSystemSymbolView(name: "person.closed.fill", size: 13.5)
-                        .foregroundStyle(displayedStrength >= 98 ? Color.primary : Color.secondary)
+                        .foregroundStyle(iconColor(isActive: displayedStrength >= 98))
                         .frame(width: 16, height: 16)
                 }
                 .buttonStyle(.plain)
@@ -840,8 +859,8 @@ public struct SequoiaAdaptiveSlider: View {
             selectPreset(targetANC)
         } label: {
             Text(title)
-                .font(.system(size: 10, weight: isActive ? .semibold : .regular))
-                .foregroundStyle(isActive ? Color.primary : Color.secondary)
+                .font(.system(size: 10, weight: (!isGreyedOut && isActive) ? .semibold : .regular))
+                .foregroundStyle(iconColor(isActive: isActive))
         }
         .buttonStyle(.plain)
     }
