@@ -64,6 +64,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     private var lastUserModeChangeTime: Date = .distantPast
     private var lastWidgetReloadSignature: String = ""
     private var hasReceivedLiveL2CAPBattery: Bool = false
+    private var lastBLELidClosedTime: Date = .distantPast
     private var blePeekCentral: CBCentralManager?
     private var lastBLEPeekTime: Date = .distantPast
     private var logStreamProcess: Process?
@@ -245,7 +246,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             self.registerDisconnectNotification(for: device)
             if !addr.isEmpty { self.state.macAddress = addr }
             if !name.isEmpty { self.state.deviceName = name }
-            if self.state.areBothBudsInCase {
+            if self.state.areBothBudsInCase && Date().timeIntervalSince(self.lastBLELidClosedTime) > 3.0 {
                 // Connecting over Classic Bluetooth with both buds docked means the case lid was just opened.
                 self.state.isCaseLidOpen = true
             }
@@ -349,8 +350,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         if state.isConnected {
             syncFromClassicPeer()
             // If Classic Bluetooth just connected with both buds in case, or both buds were just placed
-            // into the case while connected, the lid is open until BLE or disconnect reports it closed.
-            if (!wasConnected && state.areBothBudsInCase) || (!wasBothInCase && state.areBothBudsInCase) {
+            // into the case while connected, the lid is open unless BLE just reported LidClosed.
+            if Date().timeIntervalSince(lastBLELidClosedTime) > 3.0
+                && ((!wasConnected && state.areBothBudsInCase) || (!wasBothInCase && state.areBothBudsInCase)) {
                 state.isCaseLidOpen = true
             }
         } else {
@@ -1146,6 +1148,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
         let before = state
         state.isCaseLidOpen = decoded.isLidOpen
+        if !decoded.isLidOpen {
+            lastBLELidClosedTime = Date()
+        }
 
         if (0...100).contains(decoded.caseBattery) {
             state.caseBattery = decoded.caseBattery
@@ -1210,8 +1215,63 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         return results
     }
 
+    public struct BluetoothdAPP3StatusUpdate: Sendable, Equatable {
+        public let isLidOpen: Bool
+        public let bothInCase: Bool
+    }
+
+    /// Parses real-time `PID 0x2027` / `PID 0x2028` `CBDaemonServer` lines whose `AMfD` tail may be truncated
+    /// by `log stream --style compact`, extracting instant `LidClosed` and `InCase` placement state.
+    nonisolated public static func parseAPP3StatusUpdates(fromLogChunk text: String) -> [BluetoothdAPP3StatusUpdate] {
+        var results: [BluetoothdAPP3StatusUpdate] = []
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard line.contains("PID 0x2027") || line.contains("PID 0x2028") else { continue }
+            // Only accept our own paired AirPods Pro 3 (never a stranger's unpaired APP3)
+            guard line.contains("MagicPaired") || line.contains("ClassicPaired") || line.contains("SameAccount") else {
+                continue
+            }
+            guard let dvfStart = line.range(of: "DvF "),
+                  let angleOpen = line.range(of: "<", range: dvfStart.upperBound..<line.endIndex),
+                  let angleClose = line.range(of: ">", range: angleOpen.upperBound..<line.endIndex) else {
+                continue
+            }
+            let dvfFlags = line[angleOpen.upperBound..<angleClose.lowerBound]
+            let isLidOpen = !dvfFlags.contains("LidClosed")
+
+            var bothInCase = false
+            if let plcmStart = line.range(of: "Plcm ") {
+                let tail = line[plcmStart.upperBound...]
+                let plcmField = tail.split(separator: ",", maxSplits: 1).first.map(String.init) ?? ""
+                if plcmField.contains("InCase") && !plcmField.contains("InEar") {
+                    bothInCase = true
+                }
+            }
+            results.append(BluetoothdAPP3StatusUpdate(isLidOpen: isLidOpen, bothInCase: bothInCase))
+        }
+        return results
+    }
+
+    public func applyBluetoothdStatusUpdate(_ update: BluetoothdAPP3StatusUpdate) {
+        let before = state
+        state.isCaseLidOpen = update.isLidOpen
+        if !update.isLidOpen {
+            lastBLELidClosedTime = Date()
+        }
+        if update.bothInCase {
+            state.isLeftInEar = false
+            state.isRightInEar = false
+            state.isLeftInCase = true
+            state.isRightInCase = true
+        }
+        connectionStatusDescription = state.placementSummary
+        if state != before {
+            persistAndReloadWidgets()
+        }
+    }
+
     private static let bluetoothdLogPredicate =
-        "subsystem == \"com.apple.bluetooth\" AND category == \"CBDaemonServer\" AND eventMessage CONTAINS \"AMfD <4c 00 07\" AND (eventMessage CONTAINS \"06 29 20\" OR eventMessage CONTAINS \"01 27 20\" OR eventMessage CONTAINS \"01 28 20\")"
+        "subsystem == \"com.apple.bluetooth\" AND category == \"CBDaemonServer\" AND ((eventMessage CONTAINS \"AMfD <4c 00 07\" AND (eventMessage CONTAINS \"06 29 20\" OR eventMessage CONTAINS \"01 27 20\" OR eventMessage CONTAINS \"01 28 20\")) OR eventMessage CONTAINS \"PID 0x2027\" OR eventMessage CONTAINS \"PID 0x2028\")"
 
     private func startBluetoothdMagicPairingLogStream() {
         guard logStreamProcess == nil else { return }
@@ -1240,6 +1300,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             lookback.waitUntilExit()
             if let text = String(data: data, encoding: .utf8) {
                 let packets = Self.parseAPP3AMfDPackets(fromLogChunk: text)
+                let statusUpdates = Self.parseAPP3StatusUpdates(fromLogChunk: text)
                 await MainActor.run {
                     for pkt in packets {
                         if let decoded = BLEProximityDecryptor.parseProximityAdvertisement(
@@ -1249,6 +1310,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                         ) {
                             AirPodsPro3BluetoothManager.shared.applyDecodedBLEAdvertisement(decoded)
                         }
+                    }
+                    if let latest = statusUpdates.last {
+                        AirPodsPro3BluetoothManager.shared.applyBluetoothdStatusUpdate(latest)
                     }
                 }
             }
@@ -1301,7 +1365,8 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             let completedText = lineBuffer.appendAndDrainLines(chunk)
             guard !completedText.isEmpty else { return }
             let packets = Self.parseAPP3AMfDPackets(fromLogChunk: completedText)
-            guard !packets.isEmpty else { return }
+            let statusUpdates = Self.parseAPP3StatusUpdates(fromLogChunk: completedText)
+            guard !packets.isEmpty || !statusUpdates.isEmpty else { return }
             Task { @MainActor in
                 for pkt in packets {
                     if let decoded = BLEProximityDecryptor.parseProximityAdvertisement(
@@ -1311,6 +1376,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                     ) {
                         AirPodsPro3BluetoothManager.shared.applyDecodedBLEAdvertisement(decoded)
                     }
+                }
+                if let latest = statusUpdates.last {
+                    AirPodsPro3BluetoothManager.shared.applyBluetoothdStatusUpdate(latest)
                 }
             }
         }

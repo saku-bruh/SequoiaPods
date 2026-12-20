@@ -288,6 +288,15 @@ struct AirPodsPro3ProtocolRunner {
         let decoded = try! JSONDecoder().decode(AirPodsPro3State.self, from: encoded)
         check(decoded.effectiveWidgetBackgroundStyle == .amoledBlack, "AMOLED widget background must survive Codable round-trip")
 
+        // 14. Test Instant `LidClosed` & `Plcm` Parsing from Truncated `bluetoothd` `PID 0x2027` Lines
+        let lidClosedLine = "BLE Scanner Device Found: CBDevice 0CF6, Nm 'AirPods Pro³', PID 0x2027 (?), DvF 0x590 < AACP MagicPaired ClassicPaired LidClosed Connectable >, Plcm P InCase M Enabled, Prim Right"
+        let lidOpenOneInEarLine = "BLE Scanner Device Found: CBDevice 0CF6, Nm 'AirPods Pro³', PID 0x2027 (?), DvF 0x588 < AACP MagicPaired ClassicPaired Connectable >, Plcm P InEar S InCase M Enabled, Prim Right"
+        let strangerLine = "BLE Scanner Device Found: CBDevice 9999, Nm 'Stranger AirPods', PID 0x2027 (?), DvF 0x400 < Connectable LidClosed >, Plcm P InCase"
+        let updates = AirPodsPro3BluetoothManager.parseAPP3StatusUpdates(fromLogChunk: [lidClosedLine, lidOpenOneInEarLine, strangerLine].joined(separator: "\n"))
+        check(updates.count == 2, "Must parse paired APP3 lines and ignore stranger unpaired APP3 lines")
+        check(updates[0].isLidOpen == false && updates[0].bothInCase == true, "LidClosed + P InCase must decode isLidOpen=false and bothInCase=true")
+        check(updates[1].isLidOpen == true && updates[1].bothInCase == false, "No LidClosed + P InEar S InCase must decode isLidOpen=true and bothInCase=false")
+
         print("ALL \(passed) SEQUOIAPODS TELEMETRY, IN-EAR, OPTIMIZED CHARGING & ACCENT COLOR CHECKS PASSED.")
     }
 }
