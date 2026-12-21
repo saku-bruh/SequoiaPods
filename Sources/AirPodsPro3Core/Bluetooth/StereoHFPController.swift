@@ -104,7 +104,11 @@ public struct StereoHFPHeadsetSnapshot: Equatable, Sendable {
     }
 
     public var isRoutedElsewhere: Bool {
+        // Never treat AirPods as routed to another Apple device while audio or mic is actively
+        // running on this Mac; BTAudioHALPlugin can transiently report 'hnet' during profile/AACP swaps.
         currentProfileRaw == StereoHFPAudioProfile.routedElsewhere.rawValue
+            && !isOutputRunning
+            && !isInputRunning
     }
 
     public var isDegradedMono: Bool {
@@ -146,7 +150,7 @@ public enum StereoHFPModeState: Equatable, Sendable {
 
     public var badgeText: String {
         switch self {
-        case .off: return "Off"
+        case .off: return "24 kHz"
         case .unavailable: return "Unavailable"
         case .enabling: return "Switching…"
         case .disabling: return "Turning Off…"
@@ -165,11 +169,11 @@ public enum StereoHFPModeState: Equatable, Sendable {
 
     public var detailText: String {
         switch self {
-        case .off: return "Keep 48 kHz stereo when mic is active"
-        case .unavailable: return "Connect AirPods Pro 3 to use High Stereo"
-        case .enabling: return "Switching to 48 kHz High Stereo…"
+        case .off: return "Auto 24 kHz stereo calls (mono mic) · Enable for 48 kHz stereo output while mic is active"
+        case .unavailable: return "Connect AirPods Pro 3 to use Stereo Call Audio"
+        case .enabling: return "Switching to 48 kHz Stereo Call Audio…"
         case .disabling: return "Returning to Normal Audio (A2DP)…"
-        case .activeHighStereo: return "48 kHz Stereo HFP active · Spatial Audio paused"
+        case .activeHighStereo: return "48 kHz stereo output active during calls"
         case .activeLowOrDegraded(let rate):
             if rate > 0 && rate <= 16_000 {
                 return "16 kHz Mono — disconnect Bluetooth keyboard/mouse for 48 kHz"
@@ -510,6 +514,20 @@ private enum StereoHFPHardware {
 
     static func currentProfile(_ deviceID: AudioDeviceID) -> UInt32? {
         getUInt32(deviceID, selector: StereoHFPBluetoothProperty.currentAudioProfile)
+    }
+
+    /// Returns `true` only when `avcp == 'hnet'` AND the AirPods are neither actively running audio
+    /// nor selected as this Mac's default output device (preventing false "Other Device" states during
+    /// transient profile/AACP switches while the user is actively using AirPods on this Mac).
+    static func isTrulyRoutedElsewhere(_ outputID: AudioDeviceID, profile: UInt32?) -> Bool {
+        guard profile == StereoHFPAudioProfile.routedElsewhere.rawValue else { return false }
+        if isRunningSomewhere(outputID) { return false }
+        let defOut = getUInt32(
+            AudioObjectID(kAudioObjectSystemObject),
+            selector: kAudioHardwarePropertyDefaultOutputDevice
+        )
+        if defOut == outputID { return false }
+        return true
     }
 
     @discardableResult
@@ -1356,7 +1374,8 @@ private final class StereoHFPTransitionEngine: @unchecked Sendable {
         queue.sync {
             let outputID = engagedOutputID
             guard outputID != 0 else { keeper.stopHolding(); return }
-            performRelease(outputID: outputID, inputID: inputID, waitForA2DP: false)
+            // Wait briefly for A2DP ('tacl') so LowLatencyGameModeController can clear 'lola' on quit.
+            performRelease(outputID: outputID, inputID: inputID, waitForA2DP: true)
         }
     }
 
@@ -1371,7 +1390,7 @@ private final class StereoHFPTransitionEngine: @unchecked Sendable {
         guard StereoHFPHardware.isAlive(outputID) else { return .failed(kAudioHardwareBadDeviceError) }
 
         let profile = StereoHFPHardware.currentProfile(outputID)
-        if profile == StereoHFPAudioProfile.routedElsewhere.rawValue { return .routedElsewhere }
+        if StereoHFPHardware.isTrulyRoutedElsewhere(outputID, profile: profile) { return .routedElsewhere }
         if profile == StereoHFPAudioProfile.a2dp.rawValue { interruptedReleases.remove(outputID) }
         if engagedOutputID == outputID && profile == StereoHFPAudioProfile.sco.rawValue {
             let held = (holdInput && inputID != 0) ? keeper.startHolding(inputDeviceID: inputID) : false
@@ -1392,7 +1411,7 @@ private final class StereoHFPTransitionEngine: @unchecked Sendable {
             if inputID != 0 && StereoHFPHardware.isRunningSomewhere(inputID) { return .waitingForA2DP }
 
             let settledProfile = StereoHFPHardware.currentProfile(outputID)
-            if settledProfile == StereoHFPAudioProfile.routedElsewhere.rawValue { return .routedElsewhere }
+            if StereoHFPHardware.isTrulyRoutedElsewhere(outputID, profile: settledProfile) { return .routedElsewhere }
             if settledProfile == StereoHFPAudioProfile.sco.rawValue {
                 if !interruptedReleases.contains(outputID) {
                     _ = StereoHFPHardware.setBluetoothFormat(outputID, format: StereoHFPBluetoothProperty.formatStereoHFP)
@@ -1407,7 +1426,7 @@ private final class StereoHFPTransitionEngine: @unchecked Sendable {
         }
 
         let readyProfile = StereoHFPHardware.currentProfile(outputID)
-        if readyProfile == StereoHFPAudioProfile.routedElsewhere.rawValue { return .routedElsewhere }
+        if StereoHFPHardware.isTrulyRoutedElsewhere(outputID, profile: readyProfile) { return .routedElsewhere }
         if interruptedReleases.contains(outputID) {
             if readyProfile == nil { return .routedElsewhere }
             guard readyProfile == StereoHFPAudioProfile.a2dp.rawValue else { return .waitingForA2DP }
@@ -1421,9 +1440,30 @@ private final class StereoHFPTransitionEngine: @unchecked Sendable {
 
         volume.prepareForEntry(outputDeviceID: outputID)
         guard isCurrent(generation) else { volume.reset(); return .cancelled }
-        if StereoHFPHardware.currentProfile(outputID) == StereoHFPAudioProfile.routedElsewhere.rawValue {
+        if StereoHFPHardware.isTrulyRoutedElsewhere(outputID, profile: StereoHFPHardware.currentProfile(outputID)) {
             volume.reset()
             return .routedElsewhere
+        }
+
+        // Always clear Low Latency ('lola' = 0) and wait for bluetoothd's 'gmav' to drop to 0
+        // before entering Stereo HFP ('tsco'). Entering tsco while gmav == 1 causes BTAudioHALPlugin
+        // to select 10ms HAoS (codec 130), which sounds severely bitcrunched on AirPods Pro 3.
+        if StereoHFPHardware.getUInt32(outputID, selector: LowLatencyBluetoothProperty.gameModeEnabled) == 1 {
+            var lolaAddr = AudioObjectPropertyAddress(
+                mSelector: LowLatencyBluetoothProperty.a2dpLowLatencyMode,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectHasProperty(outputID, &lolaAddr) {
+                var off: UInt32 = LowLatencyBluetoothProperty.categoryOff
+                _ = AudioObjectSetPropertyData(outputID, &lolaAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &off)
+            }
+            _ = poll(interval: 0.020, timeout: 0.450) {
+                !self.isCurrent(generation)
+                    || StereoHFPHardware.getUInt32(outputID, selector: LowLatencyBluetoothProperty.gameModeEnabled) != 1
+            }
+            guard isCurrent(generation) else { volume.reset(); return .cancelled }
+            Thread.sleep(forTimeInterval: 0.040)
         }
 
         let status = StereoHFPHardware.setBluetoothFormat(outputID, format: StereoHFPBluetoothProperty.formatStereoHFP)
@@ -1619,6 +1659,7 @@ public final class StereoHFPController: ObservableObject {
     private var lastExternalMicActivityDate = Date()
     private var pendingMicIdleRelease = false
     private var lastKnownExternalMicActive = false
+    private var briefBounceInFlight = false
 
     private var hidFetchInFlight = false
     private var lastHIDFetch: Date?
@@ -1693,6 +1734,52 @@ public final class StereoHFPController: ObservableObject {
         engageInFlight = false
         engine.shutdownSynchronously(inputID: inputID)
         volumeGuard.reset()
+    }
+
+    /// Briefly drops out of Stereo HFP (`tsco`) to A2DP (`tacl`) when idle so a caller (such as
+    /// `LowLatencyGameModeController`) can write A2DP-only CoreAudio HAL properties like `'lola'`,
+    /// then immediately re-engages Stereo HFP (`tsco`) if `isEnabled` is still true.
+    ///
+    /// Returns `false` if Stereo HFP is not active, a transition is already running, or an external
+    /// mic / audio output stream is currently active (avoiding any interruption to live calls/playback).
+    @discardableResult
+    public func performBriefA2DPBounce(onA2DPReady: @escaping @MainActor () -> Void) -> Bool {
+        guard isEnabled,
+              !briefBounceInFlight,
+              !engageInFlight,
+              releasesInFlight == 0,
+              activeBtfoDeviceID != 0,
+              let snapshot = headset,
+              snapshot.outputDeviceID == activeBtfoDeviceID,
+              snapshot.isInSCO,
+              !snapshot.isOutputRunning,
+              !StereoHFPHardware.isExternalMicActive(excludingPID: getpid()) else {
+            return false
+        }
+
+        briefBounceInFlight = true
+        let outputID = snapshot.outputDeviceID
+        disengage()
+
+        Task { @MainActor [weak self] in
+            defer {
+                self?.briefBounceInFlight = false
+                self?.refreshDevices()
+            }
+            // Wait up to 1.5s for BTAudioHALPlugin to complete tsco -> tacl transition.
+            let deadline = Date().addingTimeInterval(1.5)
+            while Date() < deadline {
+                if StereoHFPHardware.currentProfile(outputID) == StereoHFPAudioProfile.a2dp.rawValue {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 60_000_000)
+            }
+            onA2DPReady()
+            // Allow bluetoothd ~140ms to propagate kBTAudioMsgPropertyLowLatencyGameMode to BTHAL
+            // before re-engaging Stereo HFP so HFPStereo selects HAoS 10ms AAC-ELD (codec 130).
+            try? await Task.sleep(nanoseconds: 140_000_000)
+        }
+        return true
     }
 
     public func refreshDevices() {
@@ -1790,7 +1877,18 @@ public final class StereoHFPController: ObservableObject {
             return
         }
 
-        guard isEnabled, !isPausedForSystemEvent, let snapshot, snapshot.canUseStereoHFP else {
+        guard isEnabled, !isPausedForSystemEvent, !briefBounceInFlight, let snapshot, snapshot.canUseStereoHFP else {
+            // Self-heal: if Stereo Call Audio is OFF and hardware was stranded in 'tsco' with no
+            // external mic running (e.g. after crash/restart), cleanly restore A2DP ('tacl').
+            if !isEnabled,
+               !briefBounceInFlight,
+               releasesInFlight == 0,
+               let snapshot,
+               snapshot.isInSCO,
+               !snapshot.isInputRunning,
+               !StereoHFPHardware.isExternalMicActive(excludingPID: getpid()) {
+                _ = StereoHFPHardware.setBluetoothFormat(snapshot.outputDeviceID, format: StereoHFPBluetoothProperty.formatA2DP)
+            }
             if snapshot?.outputDeviceID == routedElsewhereDeviceID {
                 cancelRoutedElsewhereRecheck()
             } else {
@@ -1801,7 +1899,14 @@ public final class StereoHFPController: ObservableObject {
         }
 
         let outputID = snapshot.outputDeviceID
-        if snapshot.isRoutedElsewhere || (routedElsewhereDeviceID == outputID && snapshot.currentProfileRaw == nil) {
+        let defaultOutputID = StereoHFPHardware.getUInt32(
+            AudioObjectID(kAudioObjectSystemObject),
+            selector: kAudioHardwarePropertyDefaultOutputDevice
+        )
+        let isMacDefaultOutput = (defaultOutputID == outputID)
+        // Only treat 'hnet' as "Other Device" when AirPods are NOT this Mac's default output and
+        // not actively running audio/mic. Otherwise 'hnet' is just a transient unrouted/AACP state.
+        if snapshot.isRoutedElsewhere && !isMacDefaultOutput {
             markRoutedElsewhere(snapshot)
             return
         }
@@ -1869,6 +1974,11 @@ public final class StereoHFPController: ObservableObject {
         clearRoutedElsewhere()
 
         if isEnabled {
+            // Mutually exclusive with Low Latency: turn Low Latency off first so it never
+            // re-writes 'lola'=1 while StereoHFP clears 'gmav' before entering 'tsco'.
+            if LowLatencyGameModeController.shared.isEnabled {
+                LowLatencyGameModeController.shared.isEnabled = false
+            }
             lowStereoRecoveryUsed = false
             if let snapshot = headset, !isPausedForSystemEvent, snapshot.canUseStereoHFP {
                 engage(snapshot)
@@ -1927,7 +2037,10 @@ public final class StereoHFPController: ObservableObject {
         }
 
         if activeBtfoDeviceID != 0 { disengage() }
-        if snapshot.isRoutedElsewhere { markRoutedElsewhere(snapshot); return }
+        if StereoHFPHardware.isTrulyRoutedElsewhere(outputID, profile: snapshot.currentProfileRaw) {
+            markRoutedElsewhere(snapshot)
+            return
+        }
 
         let requiresIdleOutput = busyEngageFailedUIDs.contains(snapshot.outputUID)
         if snapshot.isOutputRunning && requiresIdleOutput && !snapshot.isHighStereo {
@@ -2169,7 +2282,7 @@ public final class StereoHFPController: ObservableObject {
         if routedElsewhereRecheck == nil {
             routedElsewhereRecheck = Task { @MainActor [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    try? await Task.sleep(nanoseconds: 500_000_000)
                     guard let self, !Task.isCancelled else { return }
                     guard self.routedElsewhereDeviceID != 0, self.isEnabled, !self.isPausedForSystemEvent else {
                         self.routedElsewhereRecheck = nil
@@ -2227,6 +2340,10 @@ public final class StereoHFPController: ObservableObject {
         }
         if pendingAudioPauseDeviceID == snapshot.outputDeviceID {
             state = .pendingAudioPause
+            return
+        }
+        if briefBounceInFlight {
+            state = .enabling
             return
         }
         if activeBtfoDeviceID == snapshot.outputDeviceID {

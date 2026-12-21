@@ -6,8 +6,8 @@ public struct MenuBarPopoverView: View {
     @ObservedObject var manager: AirPodsPro3BluetoothManager
     @ObservedObject private var spatialController = SpatialAudioController.shared
     @ObservedObject private var stereoHFP = StereoHFPController.shared
-    @ObservedObject private var systemManager = SystemPermissionsAndLoginManager.shared
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(manager: AirPodsPro3BluetoothManager) {
         self.manager = manager
@@ -76,28 +76,38 @@ public struct MenuBarPopoverView: View {
             SequoiaSpatialAudioCard(
                 status: spatialController.status,
                 isConnected: manager.state.isConnected,
+                isPausedByStereoHFP: stereoHFP.state.isActivelyHighStereo,
+                isAACPSessionActive: manager.advancedSessionActive,
                 onSelectMode: { mode in
                     spatialController.setMode(mode)
+                },
+                onOpenAccessibilitySettings: {
+                    SpatialAudioController.openHeadTrackingAccessibilitySettings()
+                },
+                onEndAACPSession: {
+                    manager.endAdvancedSession(reconnect: true)
                 }
             )
 
-            // 3. Sound Modes (Off / Transparency / Adaptive / Noise Cancellation)
+            // 3. Sound Modes (Off / Transparency / Adaptive / ANC) — Unified Single-Bar Slider
             // Goes through CBClassicPeer, which bluetoothd owns, so Handoff and Control Center keep working.
-            // Disabled while both AirPods are in the case or disconnected; enabled as soon as at least one bud is in ear.
-            SequoiaListeningModeButtons(
+            // When Adaptive is active with AACP on, Off smoothly collapses away and the same single bar
+            // expands into a 3-station continuous Adaptive Audio slider (Transparency · Adaptive · ANC).
+            SequoiaListeningModeSlider(
                 listeningMode: manager.state.listeningMode,
                 allowOffMode: manager.state.allowOffListeningMode,
                 isEnabled: manager.state.canControlListeningMode,
+                isAACPActive: manager.aacpSessionPhase.isActive,
+                adaptiveNoiseStrength: manager.state.adaptiveNoiseStrength,
                 onSelectMode: { mode in
                     manager.setListeningMode(mode)
+                },
+                onChangeAdaptiveNoiseStrength: { strength, immediate in
+                    manager.setAdaptiveNoiseStrength(strength, immediate: immediate)
                 }
             )
 
-            // 4. Adaptive Audio (AACP) — Adaptive Noise Slider & Conversational Awareness
-            let showAdaptiveSlider = manager.aacpSessionPhase.isActive
-                && manager.state.listeningMode == .adaptive
-                && manager.state.canControlListeningMode
-
+            // 4. Adaptive Audio (AACP) — Session Control, Conversational Awareness, Adaptive Volume & Charge Limit
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 7) {
                     popoverAACPIndicator
@@ -141,16 +151,6 @@ public struct MenuBarPopoverView: View {
                     .labelsHidden()
                     .disabled(manager.aacpSessionPhase == .restoring || (!manager.advancedSessionActive && !manager.state.isConnected))
                 }
-
-                // ProMotion 120Hz frame-stepped drawer: updates MenuBarExtra's real NSWindow height smoothly
-                // on every vsync frame (zero SwiftUI-vs-NSWindow fight, zero flying buttons, solid opaque thumb).
-                SmoothAdaptiveDrawer(
-                    isExpanded: showAdaptiveSlider,
-                    ancStrength: manager.state.adaptiveNoiseStrength,
-                    onChange: { strength, immediate in
-                        manager.setAdaptiveNoiseStrength(strength, immediate: immediate)
-                    }
-                )
 
                 Divider()
                     .padding(.vertical, 8)
@@ -213,6 +213,201 @@ public struct MenuBarPopoverView: View {
                     .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring)
                 }
                 .help("Personalized Volume — automatically adjusts media volume based on your environment")
+
+                Divider()
+                    .padding(.vertical, 8)
+
+                // Hearing Protection (PPE, AACP 0x37 / 0x38) — audio/hearing health; auto-starts zero-drop AACP if toggled while off.
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("Hearing Protection")
+                            .font(.system(size: 12))
+                            .lineLimit(1)
+                        if manager.state.hearingHealth.ppeHearingProtectionEnabled {
+                            Text("\(manager.state.hearingHealth.ppeCapLeveldB) dBA")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color(nsColor: .systemGreen))
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color(nsColor: .systemGreen).opacity(0.16)))
+                        } else if !manager.aacpSessionPhase.isActive {
+                            Text("AACP")
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        }
+                        Spacer(minLength: 4)
+                        Toggle("", isOn: Binding(
+                            get: { manager.state.hearingHealth.ppeHearingProtectionEnabled },
+                            set: { manager.setPPEHearingProtection($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring)
+                    }
+                    .help("Hearing Protection (PPE, AACP 0x37/0x38) — caps loud ambient noise on AirPods Pro 3")
+
+                    if manager.state.hearingHealth.ppeHearingProtectionEnabled && manager.aacpSessionPhase.isActive {
+                        HStack(spacing: 8) {
+                            Text("Cap")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                            Slider(
+                                value: Binding(
+                                    get: { Double(manager.state.hearingHealth.ppeCapLeveldB) },
+                                    set: { manager.setPPECapLevel(Int($0.rounded()), immediate: false) }
+                                ),
+                                in: 75...100,
+                                step: 1,
+                                onEditingChanged: { editing in
+                                    if !editing {
+                                        manager.setPPECapLevel(manager.state.hearingHealth.ppeCapLeveldB, immediate: true)
+                                    }
+                                }
+                            )
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+
+                Divider()
+                    .padding(.vertical, 8)
+
+                // Heart Rate Monitor (RTBuddy Service 0x13) — health sensor; auto-starts zero-drop AACP if toggled while off.
+                HStack(spacing: 6) {
+                    Text("Heart Rate Monitor")
+                        .font(.system(size: 12))
+                        .lineLimit(1)
+                    if manager.state.heartRateMonitoringEnabled {
+                        if let hr = manager.state.latestHeartRate {
+                            HStack(spacing: 3) {
+                                Image(systemName: "heart.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(Color(nsColor: .systemRed))
+                                Text("\(hr.bpm) BPM")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            }
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color(nsColor: .systemRed).opacity(0.16)))
+                        } else if !(manager.state.isLeftInEar || manager.state.isRightInEar) {
+                            Text("Put in Ear")
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        } else {
+                            HStack(spacing: 3) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.55)
+                                    .frame(width: 8, height: 8)
+                                Text("Measuring…")
+                                    .font(.system(size: 9, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        }
+                    } else if let hrErr = manager.heartRateErrorStatus {
+                        Text(hrErr)
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Color(nsColor: .systemOrange))
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color(nsColor: .systemOrange).opacity(0.16)))
+                    } else if !manager.aacpSessionPhase.isActive {
+                        Text("AACP")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    }
+                    Spacer(minLength: 4)
+                    Toggle("", isOn: Binding(
+                        get: { manager.state.heartRateMonitoringEnabled },
+                        set: { manager.setHeartRateMonitoring($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring)
+                }
+                .help("Optical Heart Rate Monitor (RTBuddy 0x13) — streams live BPM while at least one AirPod is in ear (~5–15 s sensor lock)")
+
+                Divider()
+                    .padding(.vertical, 8)
+
+                // Optimized Charge Limit (80% DEOC, AACP 0x3B) — battery; auto-starts zero-drop AACP if toggled while off.
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("Optimized Charge Limit (80%)")
+                            .font(.system(size: 12))
+                            .lineLimit(1)
+                        if manager.state.isOptimizedChargeLimitTempDisabled {
+                            Text("Until 6 AM")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(Color(nsColor: .systemOrange))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color(nsColor: .systemOrange).opacity(0.16)))
+                        } else if manager.state.isAnyComponentPausedAt80 {
+                            Text("80% Hold")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(Color(nsColor: .systemGreen))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color(nsColor: .systemGreen).opacity(0.16)))
+                        } else if !manager.aacpSessionPhase.isActive {
+                            Text("AACP")
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        }
+                        Spacer(minLength: 4)
+                        Toggle("", isOn: Binding(
+                            get: { manager.state.effectiveOptimizedChargeLimitEnabled },
+                            set: { manager.setOptimizedChargeLimit($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring)
+                    }
+                    .help("Optimized Charge Limit (AACP 0x3B) — holds charging around 80% to reduce battery aging")
+
+                    if manager.state.isAnyComponentPausedAt80
+                        && manager.state.effectiveOptimizedChargeLimitEnabled
+                        && !manager.state.isOptimizedChargeLimitTempDisabled
+                        && manager.state.isConnected {
+                        Button {
+                            manager.chargeToFullUntilTomorrow()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "bolt.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("Charge to Full Until Tomorrow")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.primary.opacity(0.08))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(manager.aacpSessionPhase == .restoring)
+                    }
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -221,48 +416,83 @@ public struct MenuBarPopoverView: View {
                     .fill(Color.primary.opacity(0.05))
             )
 
-            // 5. Rest of the options
+            // 5. Audio Transport & Latency Controls
 
-            HStack(spacing: 6) {
-                Text("High Stereo Mic (48 kHz)")
-                    .font(.system(size: 12))
-                    .lineLimit(1)
-                stereoHFPStatusBadge
-                Spacer(minLength: 4)
-                Toggle("", isOn: Binding(
-                    get: { stereoHFP.isEnabled },
-                    set: { stereoHFP.isEnabled = $0 }
-                ))
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .labelsHidden()
-                .disabled((!manager.state.isConnected || !stereoHFP.isSupported) && !stereoHFP.isEnabled)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Text("Instant Mic")
+                        .font(.system(size: 12))
+                        .lineLimit(1)
+                    if stereoHFP.prewarmMic {
+                        if stereoHFP.isEnabled && (stereoHFP.isKeeperHolding || stereoHFP.state.isActivelyHighStereo) {
+                            Text("<100 ms")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Color(nsColor: .systemGreen))
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color(nsColor: .systemGreen).opacity(0.16)))
+                        } else {
+                            Text("Standby")
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if stereoHFP.prewarmMic && stereoHFP.micAuthStatus == .denied {
+                        Button("Settings…") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .controlSize(.mini)
+                    }
+                    Toggle("", isOn: Binding(
+                        get: { stereoHFP.prewarmMic },
+                        set: { stereoHFP.prewarmMic = $0 }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                }
+                .help("Keeps the Stereo Call Audio mic transport warm for <100 ms mic wake — zero recording and no orange mic dot. Active while Stereo Call Audio is on.")
+
+                Divider()
+                    .padding(.vertical, 8)
+
+                HStack(spacing: 6) {
+                    Text("Stereo Call Audio")
+                        .font(.system(size: 12))
+                        .lineLimit(1)
+                    stereoHFPStatusBadge
+                    Spacer(minLength: 4)
+                    Toggle("", isOn: Binding(
+                        get: { stereoHFP.isEnabled },
+                        set: { stereoHFP.isEnabled = $0 }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .disabled((!manager.state.isConnected || !stereoHFP.isSupported) && !stereoHFP.isEnabled)
+                }
+                .help("\(stereoHFP.state.detailText). Note: holds AirPods in HFP call transport (tsco) while on so calls stay at 48 kHz; toggle off for A2DP music & Spatial Audio.")
+
+                Divider()
+                    .padding(.vertical, 8)
+
+                LowLatencyGameModePopoverRow(
+                    isConnected: manager.state.isConnected,
+                    macAddress: manager.state.macAddress
+                )
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.primary.opacity(0.05))
             )
-            .help(stereoHFP.state.detailText)
-
-            cleanToggleRow(
-                title: "Noise Cancellation with One AirPod",
-                isOn: Binding(
-                    get: { manager.state.oneBudANCEnabled },
-                    set: { manager.setOneBudANC($0) }
-                )
-            )
-
-            cleanToggleRow(
-                title: "Open at Login",
-                isOn: Binding(
-                    get: { systemManager.isOpenAtLoginEnabled },
-                    set: { systemManager.setOpenAtLogin($0) }
-                )
-            )
-
-            Divider()
 
             HStack {
                 Button {
@@ -288,6 +518,8 @@ public struct MenuBarPopoverView: View {
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
             }
+            .padding(.horizontal, 2)
+            .padding(.top, 1)
         }
         .padding(14)
         .frame(width: 356, alignment: .top)
@@ -296,8 +528,15 @@ public struct MenuBarPopoverView: View {
             spatialController.configure(macAddress: manager.state.macAddress)
             stereoHFP.configure(macAddress: manager.state.macAddress)
             stereoHFP.refreshDevices()
-            systemManager.refreshStatus()
+            LowLatencyGameModeController.shared.configure(macAddress: manager.state.macAddress)
+            LowLatencyGameModeController.shared.refresh()
         }
+    }
+
+    private var yellowBadgeColor: Color {
+        colorScheme == .dark
+            ? Color(nsColor: .systemYellow)
+            : Color(red: 0.72, green: 0.50, blue: 0.0)
     }
 
     @ViewBuilder
@@ -310,6 +549,13 @@ public struct MenuBarPopoverView: View {
                 .padding(.horizontal, 5.5)
                 .padding(.vertical, 1)
                 .background(Capsule().fill(Color(nsColor: .systemGreen).opacity(0.16)))
+        case .off:
+            Text("24 kHz")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(yellowBadgeColor)
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color(nsColor: .systemYellow).opacity(0.16)))
         case .enabling, .disabling:
             ProgressView()
                 .controlSize(.mini)
@@ -329,27 +575,9 @@ public struct MenuBarPopoverView: View {
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1)
                 .background(Capsule().fill(Color.primary.opacity(0.08)))
-        case .off, .unavailable:
+        case .unavailable:
             EmptyView()
         }
-    }
-
-    private func cleanToggleRow(title: String, isOn: Binding<Bool>) -> some View {
-        HStack {
-            Text(title)
-                .font(.system(size: 12))
-            Spacer()
-            Toggle("", isOn: isOn)
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .labelsHidden()
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(0.05))
-        )
     }
 
     @ViewBuilder
@@ -397,7 +625,7 @@ public struct MenuBarPopoverView: View {
         case .takingOver, .verifying:
             return "Zero-drop L2CAP claim in progress…"
         case .active:
-            return "Handoff paused · toggle off to restore"
+            return "Head Tracking & Handoff paused · toggle off to restore"
         case .restoring:
             return "Reconnecting macOS Bluetooth…"
         case .rejected(let detail), .failed(let detail):
@@ -451,12 +679,832 @@ struct PrivateSystemSymbolView: View {
     }
 }
 
-// MARK: - Four-Way Listening-Mode Buttons (Off / Transparency / Adaptive / Noise Cancellation)
+// MARK: - Unified Single-Bar Listening Mode + Adaptive Audio Slider
 //
-// Every selection goes through CBClassicPeer.setListeningMode:,
-// which bluetoothd owns, so it never opens a competing L2CAP channel. Off collapses away when
-// "Allow Off" is disabled in Settings.
+// Discrete state (Off / Transparency / Adaptive / ANC, or Adaptive without AACP):
+//   • Crisp Sequoia sliding capsule with balanced weighted segments & hairline dividers.
+//   • Vibrates once (.alignment) ONLY when reaching a new mode (click or drag).
+//
+// Adaptive + AACP state:
+//   • `Off` smoothly collapses away (120Hz Animatable interpolation) and the SAME single bar
+//     expands into 3 equal stations: Transparency (left) · Adaptive (middle) · ANC (right).
+//   • Scrubbing inside the Adaptive zone smoothly sweeps AACP 0x2E (0...100, center 50 = Default)
+//     using the velocity-gated `SliderScratchHapticEngine` with center/edge major detents.
+//   • Clicking Transparency/ANC or dragging all the way to either edge switches back to that mode
+//     with a single mode-reached haptic, smoothly re-expanding `Off` on the left.
 
+public struct SequoiaListeningModeSlider: View {
+    public let listeningMode: ListeningMode
+    public let allowOffMode: Bool
+    public let isEnabled: Bool
+    public let isAACPActive: Bool
+    public let adaptiveNoiseStrength: Int
+    public let showCardBackground: Bool
+    public let onSelectMode: (ListeningMode) -> Void
+    public let onChangeAdaptiveNoiseStrength: ((Int, Bool) -> Void)?
+
+    @State private var pendingMode: ListeningMode? = nil
+    @State private var pendingClearWorkItem: DispatchWorkItem? = nil
+    @State private var isDragging: Bool = false
+    @State private var dragBeganInAdaptive: Bool = false
+    @State private var discreteDragOffset: CGFloat? = nil
+    @State private var discreteDragWidth: CGFloat? = nil
+    @State private var discreteDragPreviewMode: ListeningMode? = nil
+    @State private var lastDiscreteHapticMode: ListeningMode? = nil
+    @State private var localAdaptiveStrength: Double? = nil
+    @State private var dragInitialStrength: Double = 50
+    @State private var adaptiveDragExitMode: ListeningMode? = nil
+    @State private var adaptiveHapticEngine = SliderScratchHapticEngine(
+        slowScratchStep: 0.15,
+        fastScratchStep: 0.018,
+        slowVelocityThreshold: 0.35,
+        fastVelocityThreshold: 2.20,
+        minScratchInterval: 0.016,
+        majorDetents: [0.0, 0.5, 1.0],
+        detentTolerance: 0.004
+    )
+
+    public init(
+        listeningMode: ListeningMode,
+        allowOffMode: Bool = true,
+        isEnabled: Bool = true,
+        isAACPActive: Bool = false,
+        adaptiveNoiseStrength: Int = 50,
+        showCardBackground: Bool = true,
+        onSelectMode: @escaping (ListeningMode) -> Void,
+        onChangeAdaptiveNoiseStrength: ((Int, Bool) -> Void)? = nil
+    ) {
+        self.listeningMode = listeningMode
+        self.allowOffMode = allowOffMode
+        self.isEnabled = isEnabled
+        self.isAACPActive = isAACPActive
+        self.adaptiveNoiseStrength = adaptiveNoiseStrength
+        self.showCardBackground = showCardBackground
+        self.onSelectMode = onSelectMode
+        self.onChangeAdaptiveNoiseStrength = onChangeAdaptiveNoiseStrength
+    }
+
+    private var effectiveMode: ListeningMode {
+        pendingMode ?? listeningMode
+    }
+
+    /// True whenever the unified bar is in 3-station continuous Adaptive Audio fine-tune mode.
+    private var isAdaptiveContinuous: Bool {
+        isEnabled && isAACPActive && effectiveMode == .adaptive && onChangeAdaptiveNoiseStrength != nil
+    }
+
+    private var shouldShowOff: Bool {
+        allowOffMode && !isAdaptiveContinuous
+    }
+
+    private var displayedStrength: Double {
+        let raw = localAdaptiveStrength ?? Double(adaptiveNoiseStrength)
+        return max(0, min(100, raw))
+    }
+
+    private func commitMode(_ chosen: ListeningMode, fireHaptic: Bool) {
+        guard chosen != effectiveMode else { return }
+        if fireHaptic {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        }
+        pendingMode = chosen
+        pendingClearWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            pendingMode = nil
+        }
+        pendingClearWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+        onSelectMode(chosen)
+    }
+
+    private func resetDragState() {
+        isDragging = false
+        dragBeganInAdaptive = false
+        discreteDragOffset = nil
+        discreteDragWidth = nil
+        discreteDragPreviewMode = nil
+        lastDiscreteHapticMode = nil
+        adaptiveDragExitMode = nil
+        adaptiveHapticEngine.end()
+    }
+
+    public var body: some View {
+        let track = ListeningModeUnifiedTrack(
+            offVisibility: shouldShowOff ? 1.0 : 0.0,
+            adaptiveProgress: isAdaptiveContinuous ? 1.0 : 0.0,
+            isEnabled: isEnabled,
+            effectiveMode: effectiveMode,
+            isAdaptiveContinuous: isAdaptiveContinuous,
+            displayedStrength: displayedStrength,
+            isDragging: isDragging,
+            dragBeganInAdaptive: dragBeganInAdaptive,
+            discreteDragOffset: discreteDragOffset,
+            discreteDragWidth: discreteDragWidth,
+            discreteDragPreviewMode: discreteDragPreviewMode,
+            adaptiveDragExitMode: adaptiveDragExitMode,
+            onDragChanged: { locationX, startX, translationX, innerWidth, frames in
+                handleDragChanged(
+                    locationX: locationX,
+                    startX: startX,
+                    translationX: translationX,
+                    innerWidth: innerWidth,
+                    frames: frames
+                )
+            },
+            onDragEnded: { locationX, innerWidth, frames in
+                handleDragEnded(
+                    locationX: locationX,
+                    innerWidth: innerWidth,
+                    frames: frames
+                )
+            }
+        )
+        .frame(height: 52)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: shouldShowOff)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: isAdaptiveContinuous)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1.0 : 0.45)
+        .onChange(of: listeningMode) { _, _ in
+            pendingClearWorkItem?.cancel()
+            pendingClearWorkItem = nil
+            pendingMode = nil
+        }
+        .onChange(of: isEnabled) { _, enabled in
+            if !enabled {
+                resetDragState()
+                localAdaptiveStrength = nil
+                pendingClearWorkItem?.cancel()
+                pendingClearWorkItem = nil
+                pendingMode = nil
+            }
+        }
+        .onChange(of: isAdaptiveContinuous) { _, active in
+            if !active {
+                localAdaptiveStrength = nil
+                adaptiveDragExitMode = nil
+            }
+        }
+
+        if showCardBackground {
+            track
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color.primary.opacity(0.09), lineWidth: 0.7)
+                        )
+                )
+        } else {
+            track
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(0.07))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color.primary.opacity(0.10), lineWidth: 0.7)
+                        )
+                )
+        }
+    }
+
+    // MARK: - Unified Gesture Handling (Discrete Mode-Reached vs. Adaptive Scratch Haptics)
+
+    private func snapAdaptiveStrength(_ raw: Double) -> Double {
+        let clamped = max(0, min(100, raw))
+        if abs(clamped - 50.0) <= 3.0 {
+            return 50.0
+        }
+        return clamped.rounded()
+    }
+
+    private func adaptiveStrength(forPointerX pointerX: CGFloat, frames: ListeningModeTrackFrames) -> Double {
+        let range = frames.adaptivePillCenterRange
+        let span = max(1, range.upperBound - range.lowerBound)
+        let frac = Double((pointerX - range.lowerBound) / span)
+        return snapAdaptiveStrength(frac * 100.0)
+    }
+
+    private func handleDragChanged(
+        locationX: CGFloat,
+        startX: CGFloat,
+        translationX: CGFloat,
+        innerWidth: CGFloat,
+        frames: ListeningModeTrackFrames
+    ) {
+        guard isEnabled else { return }
+
+        if !isDragging && abs(translationX) >= 4 {
+            isDragging = true
+            dragBeganInAdaptive = isAdaptiveContinuous
+            if dragBeganInAdaptive {
+                dragInitialStrength = displayedStrength
+                adaptiveDragExitMode = nil
+                adaptiveHapticEngine.end()
+            } else {
+                let initial = effectiveMode
+                discreteDragPreviewMode = initial
+                lastDiscreteHapticMode = initial
+            }
+        }
+
+        guard isDragging else { return }
+        let pointerX = max(0, min(innerWidth, locationX))
+
+        if dragBeganInAdaptive {
+            // Crossing cleanly into the left Transparency or right ANC station locks onto that mode
+            // with ONE crisp haptic (and 6pt hysteresis so the boundary never chatters).
+            let leftEnter = frames.transparency.maxX - 4
+            let leftLeave = frames.transparency.maxX + 4
+            let rightEnter = frames.anc.x + 4
+            let rightLeave = frames.anc.x - 4
+
+            if pointerX <= leftEnter || (adaptiveDragExitMode == .transparency && pointerX < leftLeave) {
+                if adaptiveDragExitMode != .transparency {
+                    adaptiveDragExitMode = .transparency
+                    adaptiveHapticEngine.end()
+                    performSliderScratchHaptic(.majorDetent)
+                }
+                return
+            }
+            if pointerX >= rightEnter || (adaptiveDragExitMode == .anc && pointerX > rightLeave) {
+                if adaptiveDragExitMode != .anc {
+                    adaptiveDragExitMode = .anc
+                    adaptiveHapticEngine.end()
+                    performSliderScratchHaptic(.majorDetent)
+                }
+                return
+            }
+
+            if adaptiveDragExitMode != nil {
+                adaptiveDragExitMode = nil
+                dragInitialStrength = displayedStrength
+                adaptiveHapticEngine.end()
+            }
+
+            let nextStrength = adaptiveStrength(forPointerX: pointerX, frames: frames)
+            let haptic = adaptiveHapticEngine.update(
+                value: nextStrength / 100.0,
+                initialValue: dragInitialStrength / 100.0,
+                timestamp: ProcessInfo.processInfo.systemUptime
+            )
+            performSliderScratchHaptic(haptic)
+            localAdaptiveStrength = nextStrength
+            onChangeAdaptiveNoiseStrength?(Int(nextStrength), false)
+        } else {
+            let thumb = frames.interpolatedDiscreteThumb(for: pointerX, includeOff: shouldShowOff)
+            discreteDragOffset = thumb.x
+            discreteDragWidth = thumb.width
+
+            let targetMode = frames.mode(at: pointerX, includeOff: shouldShowOff)
+            if discreteDragPreviewMode != targetMode {
+                discreteDragPreviewMode = targetMode
+            }
+            if lastDiscreteHapticMode != targetMode {
+                lastDiscreteHapticMode = targetMode
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            }
+        }
+    }
+
+    private func handleDragEnded(
+        locationX: CGFloat,
+        innerWidth: CGFloat,
+        frames: ListeningModeTrackFrames
+    ) {
+        guard isEnabled else {
+            resetDragState()
+            return
+        }
+
+        let pointerX = max(0, min(innerWidth, locationX))
+        let wasDragging = isDragging
+        let wasAdaptiveDrag = dragBeganInAdaptive
+        let exitMode = adaptiveDragExitMode
+        let previewMode = discreteDragPreviewMode
+
+        resetDragState()
+
+        if wasDragging {
+            if wasAdaptiveDrag {
+                if let exitMode {
+                    localAdaptiveStrength = nil
+                    commitMode(exitMode, fireHaptic: false)
+                } else {
+                    let finalStrength = Int(adaptiveStrength(forPointerX: pointerX, frames: frames))
+                    localAdaptiveStrength = nil
+                    onChangeAdaptiveNoiseStrength?(finalStrength, true)
+                }
+            } else {
+                let finalMode = previewMode ?? frames.mode(at: pointerX, includeOff: shouldShowOff)
+                commitMode(finalMode, fireHaptic: false)
+            }
+        } else {
+            // Simple click (no drag)
+            if isAdaptiveContinuous {
+                if pointerX < frames.transparency.maxX {
+                    localAdaptiveStrength = nil
+                    commitMode(.transparency, fireHaptic: true)
+                } else if pointerX > frames.anc.x {
+                    localAdaptiveStrength = nil
+                    commitMode(.anc, fireHaptic: true)
+                } else {
+                    let centerX = frames.adaptive.midX
+                    if abs(pointerX - centerX) <= 14 {
+                        if Int(displayedStrength.rounded()) != 50 {
+                            performSliderScratchHaptic(.majorDetent)
+                        }
+                        localAdaptiveStrength = nil
+                        onChangeAdaptiveNoiseStrength?(50, true)
+                    } else {
+                        let clickedStrength = Int(adaptiveStrength(forPointerX: pointerX, frames: frames))
+                        if clickedStrength != Int(displayedStrength.rounded()) {
+                            let isDetent = (clickedStrength == 0 || clickedStrength == 50 || clickedStrength == 100)
+                            performSliderScratchHaptic(isDetent ? .majorDetent : .scratchTick)
+                        }
+                        localAdaptiveStrength = nil
+                        onChangeAdaptiveNoiseStrength?(clickedStrength, true)
+                    }
+                }
+            } else {
+                let clickedMode = frames.mode(at: pointerX, includeOff: shouldShowOff)
+                commitMode(clickedMode, fireHaptic: true)
+            }
+        }
+    }
+}
+
+// MARK: - 120Hz Animatable Track Geometry & Floating Adaptive Pill Rendering
+
+private struct ListeningModeTrackFrames {
+    struct Segment {
+        let mode: ListeningMode
+        let x: CGFloat
+        let width: CGFloat
+        var midX: CGFloat { x + width * 0.5 }
+        var maxX: CGFloat { x + width }
+    }
+
+    let off: Segment
+    let transparency: Segment
+    let adaptive: Segment
+    let anc: Segment
+    let innerWidth: CGFloat
+
+    /// Width of the floating Adaptive capsule inside the open middle track (`Transparency` ... `ANC`).
+    var adaptivePillWidth: CGFloat {
+        min(70, max(58, adaptive.width * 0.42))
+    }
+
+    /// Horizontal center range (`0...100`) that the floating Adaptive capsule travels cleanly
+    /// between the `Transparency` and `ANC` stations without ever overlapping either label.
+    var adaptivePillCenterRange: ClosedRange<CGFloat> {
+        let half = adaptivePillWidth * 0.5
+        let lo = adaptive.x + half
+        let hi = max(lo, adaptive.maxX - half)
+        return lo...hi
+    }
+
+    init(innerWidth: CGFloat, offVisibility: CGFloat, adaptiveProgress: CGFloat) {
+        self.innerWidth = innerWidth
+        let v = max(0, min(1, offVisibility))
+        let a = max(0, min(1, adaptiveProgress))
+
+        // Discrete weights (interpolated smoothly between 4-mode and 3-mode when Off is hidden)
+        let dOff   = 0.82 * v
+        let dTrans = 1.20 + (1.26 - 1.20) * v
+        let dAdapt = 1.00 + (1.05 - 1.00) * v
+        let dANC   = 0.80 + (0.87 - 0.80) * v
+        let dSum   = max(0.0001, dOff + dTrans + dAdapt + dANC)
+
+        let dOffF   = dOff / dSum
+        let dTransF = dTrans / dSum
+        let dAdaptF = dAdapt / dSum
+        let dANCF   = dANC / dSum
+
+        // Continuous Adaptive + AACP fractions: symmetric left/right endpoints (`24%` each = ~77pt)
+        // framing a wide unobstructed `52%` (~168pt) center track where the floating Adaptive pill glides.
+        let aOffF: CGFloat   = 0.0
+        let aTransF: CGFloat = 0.24
+        let aAdaptF: CGFloat = 0.52
+        let aANCF: CGFloat   = 0.24
+
+        let offW   = innerWidth * (dOffF   + (aOffF   - dOffF)   * a)
+        let transW = innerWidth * (dTransF + (aTransF - dTransF) * a)
+        let adaptW = innerWidth * (dAdaptF + (aAdaptF - dAdaptF) * a)
+        let ancW   = innerWidth * (dANCF   + (aANCF   - dANCF)   * a)
+
+        self.off          = Segment(mode: .off, x: 0, width: offW)
+        self.transparency = Segment(mode: .transparency, x: offW, width: transW)
+        self.adaptive     = Segment(mode: .adaptive, x: offW + transW, width: adaptW)
+        self.anc          = Segment(mode: .anc, x: offW + transW + adaptW, width: ancW)
+    }
+
+    func visibleSegments(includeOff: Bool) -> [Segment] {
+        includeOff ? [off, transparency, adaptive, anc] : [transparency, adaptive, anc]
+    }
+
+    func segment(for mode: ListeningMode) -> Segment {
+        switch mode {
+        case .off: return off
+        case .transparency: return transparency
+        case .adaptive: return adaptive
+        case .anc: return anc
+        }
+    }
+
+    func mode(at pointerX: CGFloat, includeOff: Bool) -> ListeningMode {
+        let segs = visibleSegments(includeOff: includeOff)
+        for seg in segs where pointerX < seg.maxX {
+            return seg.mode
+        }
+        return segs.last?.mode ?? .anc
+    }
+
+    func interpolatedDiscreteThumb(for pointerX: CGFloat, includeOff: Bool) -> (x: CGFloat, width: CGFloat) {
+        let segs = visibleSegments(includeOff: includeOff)
+        guard let first = segs.first, let last = segs.last else { return (0, 0) }
+        let clampedX = max(first.midX, min(last.midX, pointerX))
+        for i in 0..<(segs.count - 1) {
+            let left = segs[i]
+            let right = segs[i + 1]
+            if clampedX <= right.midX || i == segs.count - 2 {
+                let span = max(0.0001, right.midX - left.midX)
+                let t = max(0, min(1, (clampedX - left.midX) / span))
+                return (
+                    x: left.x + (right.x - left.x) * t,
+                    width: left.width + (right.width - left.width) * t
+                )
+            }
+        }
+        return (last.x, last.width)
+    }
+
+    /// Maps Adaptive Noise Strength (`0...100`, where `50` = dead center) onto the floating
+    /// Adaptive capsule's `(x, width)` strictly inside the open middle track (`adaptive.x ... adaptive.maxX`).
+    func adaptivePill(forStrength strength: Double) -> (x: CGFloat, width: CGFloat) {
+        let w = adaptivePillWidth
+        let range = adaptivePillCenterRange
+        let frac = CGFloat(max(0, min(100, strength)) / 100.0)
+        let centerX = range.lowerBound + (range.upperBound - range.lowerBound) * frac
+        return (x: centerX - w * 0.5, width: w)
+    }
+}
+
+private struct ListeningModeUnifiedTrack: View, Animatable {
+    var offVisibility: CGFloat
+    var adaptiveProgress: CGFloat
+    let isEnabled: Bool
+    let effectiveMode: ListeningMode
+    let isAdaptiveContinuous: Bool
+    let displayedStrength: Double
+    let isDragging: Bool
+    let dragBeganInAdaptive: Bool
+    let discreteDragOffset: CGFloat?
+    let discreteDragWidth: CGFloat?
+    let discreteDragPreviewMode: ListeningMode?
+    let adaptiveDragExitMode: ListeningMode?
+    let onDragChanged: (CGFloat, CGFloat, CGFloat, CGFloat, ListeningModeTrackFrames) -> Void
+    let onDragEnded: (CGFloat, CGFloat, ListeningModeTrackFrames) -> Void
+
+    private let inset: CGFloat = 3.0
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(offVisibility, adaptiveProgress) }
+        set {
+            offVisibility = newValue.first
+            adaptiveProgress = newValue.second
+        }
+    }
+
+    private func pillGeometry(frames: ListeningModeTrackFrames) -> (x: CGFloat, width: CGFloat) {
+        if isDragging {
+            if dragBeganInAdaptive {
+                if let exitMode = adaptiveDragExitMode {
+                    let seg = frames.segment(for: exitMode)
+                    return (seg.x, seg.width)
+                }
+                return frames.adaptivePill(forStrength: displayedStrength)
+            } else if let x = discreteDragOffset, let w = discreteDragWidth {
+                return (x, w)
+            }
+        }
+
+        if isAdaptiveContinuous || adaptiveProgress > 0.5 {
+            if isAdaptiveContinuous {
+                return frames.adaptivePill(forStrength: displayedStrength)
+            }
+        }
+        let seg = frames.segment(for: effectiveMode)
+        return (seg.x, seg.width)
+    }
+
+    private var highlightedDiscreteMode: ListeningMode? {
+        if isDragging && !dragBeganInAdaptive {
+            return discreteDragPreviewMode ?? effectiveMode
+        }
+        if isAdaptiveContinuous {
+            return adaptiveDragExitMode
+        }
+        return effectiveMode
+    }
+
+    private var floatingAdaptiveLabel: String {
+        if isDragging && dragBeganInAdaptive && adaptiveDragExitMode == nil {
+            let s = Int(displayedStrength.rounded())
+            if s == 50 { return "Default" }
+            return s < 50 ? "More Noise" : "Less Noise"
+        }
+        return "Adaptive"
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let innerWidth = max(1, geo.size.width - inset * 2)
+            let thumbHeight = max(1, geo.size.height - inset * 2)
+            let frames = ListeningModeTrackFrames(
+                innerWidth: innerWidth,
+                offVisibility: offVisibility,
+                adaptiveProgress: adaptiveProgress
+            )
+            let pill = pillGeometry(frames: frames)
+            let offOpacity = Double(max(0, min(1, (offVisibility - 0.15) / 0.85)))
+            let railOpacity = Double(max(0, min(1, (adaptiveProgress - 0.25) / 0.75)))
+            let discreteLayerOpacity = Double(max(0, min(1, 1.0 - adaptiveProgress * 1.35)))
+            let isFloatingAdaptivePill = isEnabled && isAdaptiveContinuous && adaptiveDragExitMode == nil
+
+            ZStack(alignment: .topLeading) {
+                // 1. Subtle hairline dividers (discrete mode only; fade out cleanly in Adaptive continuous mode)
+                if discreteLayerOpacity > 0.01 {
+                    let dividerHeight = max(12, thumbHeight * 0.46)
+                    let dividerY = inset + (thumbHeight - dividerHeight) * 0.5
+                    let boundaries: [(x: CGFloat, left: ListeningMode, right: ListeningMode, vis: Double)] = [
+                        (frames.transparency.x, .off, .transparency, offOpacity),
+                        (frames.adaptive.x, .transparency, .adaptive, 1.0),
+                        (frames.anc.x, .adaptive, .anc, 1.0)
+                    ]
+                    ForEach(0..<boundaries.count, id: \.self) { idx in
+                        let b = boundaries[idx]
+                        let adjacent = isEnabled && (highlightedDiscreteMode == b.left || highlightedDiscreteMode == b.right)
+                        Capsule()
+                            .fill(Color.primary.opacity(0.10))
+                            .frame(width: 1, height: dividerHeight)
+                            .offset(x: inset + b.x - 0.5, y: dividerY)
+                            .opacity(adjacent ? 0 : b.vis * discreteLayerOpacity)
+                            .animation(.easeInOut(duration: 0.14), value: highlightedDiscreteMode)
+                    }
+                }
+
+                // 2. macOS Sequoia recessed capsule slider track with soft center-to-pill accent fill
+                if railOpacity > 0.01 {
+                    let railHeight: CGFloat = 14
+                    let railY = inset + (thumbHeight - railHeight) * 0.5
+                    let railLeft = inset + frames.adaptive.x + 6
+                    let railRight = inset + frames.adaptive.maxX - 6
+                    let railWidth = max(1, railRight - railLeft)
+                    let centerX = inset + frames.adaptive.midX
+                    let pillCenterX = inset + pill.x + pill.width * 0.5
+
+                    ZStack(alignment: .leading) {
+                        // Recessed Sequoia capsule groove (echoing Control Center Sound/Display sliders)
+                        Capsule()
+                            .fill(Color.primary.opacity(0.09))
+
+                        // Smooth accent fill from exact center Default (50%) into the floating Adaptive pill
+                        if isFloatingAdaptivePill {
+                            let localCenter = centerX - railLeft
+                            let localPillCenter = max(0, min(railWidth, pillCenterX - railLeft))
+                            let beamStart = min(localCenter, localPillCenter)
+                            let beamWidth = abs(localPillCenter - localCenter)
+                            let towardRight = localPillCenter >= localCenter
+                            if beamWidth > 1 {
+                                Rectangle()
+                                    .fill(
+                                        LinearGradient(
+                                            colors: towardRight
+                                                ? [Color.accentColor.opacity(0.28), Color.accentColor.opacity(0.78)]
+                                                : [Color.accentColor.opacity(0.78), Color.accentColor.opacity(0.28)],
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                    )
+                                    .frame(width: beamWidth, height: railHeight)
+                                    .offset(x: beamStart)
+                                    .animation(
+                                        isDragging ? nil : .spring(response: 0.22, dampingFraction: 0.88),
+                                        value: displayedStrength
+                                    )
+                            }
+                        }
+
+                        // Single crisp center Default detent marker tucked neatly inside the capsule
+                        Capsule()
+                            .fill(Color.primary.opacity(0.32))
+                            .frame(width: 1.75, height: 8)
+                            .offset(x: (centerX - railLeft) - 0.875)
+                    }
+                    .frame(width: railWidth, height: railHeight)
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(Color.primary.opacity(0.10), lineWidth: 0.6)
+                    )
+                    .offset(x: railLeft, y: railY)
+                    .opacity(railOpacity)
+                    .allowsHitTesting(false)
+                }
+
+                // 3. Unselected icons + labels layer (Adaptive base label fades away once floating pill takes over)
+                labelsLayer(
+                    frames: frames,
+                    thumbHeight: thumbHeight,
+                    offOpacity: offOpacity,
+                    adaptiveStaticOpacity: discreteLayerOpacity,
+                    isWhiteMask: false
+                )
+                .padding(inset)
+
+                // 4. Solid macOS Sequoia accent sliding capsule
+                if isEnabled {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.accentColor)
+                        .shadow(
+                            color: isFloatingAdaptivePill ? Color.black.opacity(0.22) : .clear,
+                            radius: isFloatingAdaptivePill ? 3 : 0,
+                            y: isFloatingAdaptivePill ? 1 : 0
+                        )
+                        .frame(width: max(1, pill.width), height: thumbHeight)
+                        .offset(x: inset + pill.x, y: inset)
+                        .animation(
+                            isDragging ? nil : .spring(response: 0.22, dampingFraction: 0.88),
+                            value: effectiveMode
+                        )
+                        .animation(
+                            isDragging ? nil : .spring(response: 0.22, dampingFraction: 0.88),
+                            value: displayedStrength
+                        )
+                        .animation(
+                            .spring(response: 0.16, dampingFraction: 0.90),
+                            value: adaptiveDragExitMode
+                        )
+                }
+
+                // 5a. Floating Adaptive pill's own crisp white icon + label (moves WITH the pill — zero clipped letters!)
+                if isFloatingAdaptivePill {
+                    VStack(spacing: 4) {
+                        glyph(for: .adaptive)
+                            .frame(height: 19)
+                            .foregroundStyle(Color.white)
+                        Text(floatingAdaptiveLabel)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .frame(height: 13)
+                    }
+                    .padding(.horizontal, 3)
+                    .frame(width: max(1, pill.width), height: thumbHeight)
+                    .offset(x: inset + pill.x, y: inset)
+                    .opacity(railOpacity)
+                    .allowsHitTesting(false)
+                    .animation(
+                        isDragging ? nil : .spring(response: 0.22, dampingFraction: 0.88),
+                        value: displayedStrength
+                    )
+                    .animation(
+                        isDragging ? nil : .spring(response: 0.22, dampingFraction: 0.88),
+                        value: effectiveMode
+                    )
+                }
+
+                // 5b. Pure-white masked top icons + labels for discrete segments (Off / Transparency / ANC,
+                //     and Adaptive in discrete non-AACP mode, plus Transparency/ANC snap-exit during Adaptive drag)
+                if isEnabled && (!isFloatingAdaptivePill || discreteLayerOpacity > 0.01) {
+                    labelsLayer(
+                        frames: frames,
+                        thumbHeight: thumbHeight,
+                        offOpacity: offOpacity,
+                        adaptiveStaticOpacity: discreteLayerOpacity,
+                        isWhiteMask: true
+                    )
+                    .padding(inset)
+                    .allowsHitTesting(false)
+                    .mask(
+                        ZStack(alignment: .topLeading) {
+                            Color.clear
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .frame(width: max(1, pill.width), height: thumbHeight)
+                                .offset(x: inset + pill.x, y: inset)
+                                .animation(
+                                    isDragging ? nil : .spring(response: 0.22, dampingFraction: 0.88),
+                                    value: effectiveMode
+                                )
+                                .animation(
+                                    isDragging ? nil : .spring(response: 0.22, dampingFraction: 0.88),
+                                    value: displayedStrength
+                                )
+                                .animation(
+                                    .spring(response: 0.16, dampingFraction: 0.90),
+                                    value: adaptiveDragExitMode
+                                )
+                        }
+                    )
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                    .onChanged { value in
+                        onDragChanged(
+                            value.location.x - inset,
+                            value.startLocation.x - inset,
+                            value.translation.width,
+                            innerWidth,
+                            frames
+                        )
+                    }
+                    .onEnded { value in
+                        onDragEnded(
+                            value.location.x - inset,
+                            innerWidth,
+                            frames
+                        )
+                    }
+            )
+        }
+    }
+
+    private func labelsLayer(
+        frames: ListeningModeTrackFrames,
+        thumbHeight: CGFloat,
+        offOpacity: Double,
+        adaptiveStaticOpacity: Double,
+        isWhiteMask: Bool
+    ) -> some View {
+        HStack(spacing: 0) {
+            // Off segment collapses width smoothly to 0 while keeping fixed inner layout so text never squishes
+            segmentLabel(for: .off, isWhiteMask: isWhiteMask)
+                .frame(width: 60, height: thumbHeight)
+                .frame(width: frames.off.width, height: thumbHeight)
+                .clipped()
+                .opacity(offOpacity)
+
+            segmentLabel(for: .transparency, isWhiteMask: isWhiteMask)
+                .frame(width: frames.transparency.width, height: thumbHeight)
+
+            segmentLabel(for: .adaptive, isWhiteMask: isWhiteMask)
+                .frame(width: frames.adaptive.width, height: thumbHeight)
+                .opacity(adaptiveStaticOpacity)
+
+            segmentLabel(for: .anc, isWhiteMask: isWhiteMask)
+                .frame(width: frames.anc.width, height: thumbHeight)
+        }
+    }
+
+    private func segmentLabel(for mode: ListeningMode, isWhiteMask: Bool) -> some View {
+        VStack(spacing: 4) {
+            glyph(for: mode)
+                .frame(height: 19)
+                .foregroundStyle(isWhiteMask ? Color.white : Color.primary.opacity(0.80))
+            Text(title(for: mode))
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(isWhiteMask ? Color.white : Color.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(height: 13)
+        }
+        .padding(.horizontal, 2)
+        .help(helpText(for: mode))
+    }
+
+    private func title(for mode: ListeningMode) -> String {
+        switch mode {
+        case .off: return "Off"
+        case .transparency: return "Transparency"
+        case .adaptive: return "Adaptive"
+        case .anc: return "ANC"
+        }
+    }
+
+    private func helpText(for mode: ListeningMode) -> String {
+        if isAdaptiveContinuous && mode == .adaptive {
+            return "Drag left toward Transparency (More Noise) or right toward ANC (Less Noise) · Click center for Default"
+        }
+        return title(for: mode)
+    }
+
+    @ViewBuilder
+    private func glyph(for mode: ListeningMode) -> some View {
+        switch mode {
+        case .off: PrivateSystemSymbolView(name: "person.open.fill", size: 17.0)
+        case .transparency: PrivateSystemSymbolView(name: "person.and.background.dotted", size: 17.0)
+        case .adaptive: PrivateSystemSymbolView(name: "person.and.sparkles.fill", size: 17.0)
+        case .anc: PrivateSystemSymbolView(name: "person.closed.fill", size: 17.0)
+        }
+    }
+}
+
+/// Backwards-compatible wrapper preserving the public `SequoiaListeningModeButtons` API for `MainDashboardView`.
 public struct SequoiaListeningModeButtons: View {
     public let listeningMode: ListeningMode
     public let allowOffMode: Bool
@@ -475,97 +1523,155 @@ public struct SequoiaListeningModeButtons: View {
         self.onSelectMode = onSelectMode
     }
 
-    private var modes: [ListeningMode] {
-        allowOffMode ? [.off, .transparency, .adaptive, .anc] : [.transparency, .adaptive, .anc]
-    }
-
     public var body: some View {
-        HStack(spacing: 6) {
-            ForEach(modes) { mode in
-                modeButton(mode)
-            }
-        }
-        .disabled(!isEnabled)
-        .opacity(isEnabled ? 1.0 : 0.45)
-        .transaction { $0.animation = nil }
-    }
-
-    @ViewBuilder
-    private func modeButton(_ mode: ListeningMode) -> some View {
-        let isSelected = isEnabled && (listeningMode == mode)
-        Button {
-            guard isEnabled else { return }
-            onSelectMode(mode)
-        } label: {
-            VStack(spacing: 5) {
-                glyph(for: mode)
-                    .frame(height: 20)
-                    .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.80))
-                Text(title(for: mode))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(isSelected ? Color.white : Color.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                    .frame(height: 13)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 54)
-            .padding(.horizontal, 2)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.07))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .stroke(Color.primary.opacity(isSelected ? 0.0 : 0.10), lineWidth: 0.7)
-                    )
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .transaction { $0.animation = nil }
-        .accessibilityLabel(title(for: mode))
-    }
-
-    private func title(for mode: ListeningMode) -> String {
-        switch mode {
-        case .off: return "Off"
-        case .transparency: return "Transparency"
-        case .adaptive: return "Adaptive"
-        case .anc: return "Noise Cancellation"
-        }
-    }
-
-    @ViewBuilder
-    private func glyph(for mode: ListeningMode) -> some View {
-        // The same (private) glyphs Control Center uses, with drawn fallbacks inside the loader.
-        switch mode {
-        case .off: PrivateSystemSymbolView(name: "person.open.fill", size: 17.0)
-        case .transparency: PrivateSystemSymbolView(name: "person.and.background.dotted", size: 17.0)
-        case .adaptive: PrivateSystemSymbolView(name: "person.and.sparkles.fill", size: 17.0)
-        case .anc: PrivateSystemSymbolView(name: "person.closed.fill", size: 17.0)
-        }
+        SequoiaListeningModeSlider(
+            listeningMode: listeningMode,
+            allowOffMode: allowOffMode,
+            isEnabled: isEnabled,
+            showCardBackground: false,
+            onSelectMode: onSelectMode
+        )
     }
 }
 
 // MARK: - Native macOS Spatial Audio Card (Dolby Atmos / Multichannel & Spatialize Stereo: Off / Fixed / Head Tracked)
 
+/// Crisp vector Dolby Double-D emblem (`D Ɑ`) displayed strictly to the left of Dolby format labels
+/// (`Dolby Atmos` / `Dolby Audio`) when a Dolby track is actively playing.
+public struct DolbyLogoMark: Shape {
+    public init() {}
+
+    public func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let r = h / 2.0
+        let midY = rect.minY + r
+        // Classic Dolby Double-D proportions (~1.44:1 aspect ratio, crisp center gap).
+        let centerGap = max(0.8, w * 0.055)
+        let leftArcMaxX = rect.minX + (w - centerGap) / 2.0
+        let leftCx = max(rect.minX, leftArcMaxX - r)
+        let rightArcMinX = rect.maxX - (w - centerGap) / 2.0
+        let rightCx = min(rect.maxX, rightArcMinX + r)
+
+        var path = Path()
+
+        // Left D: flat vertical spine on far left, semicircular curve facing inward (right)
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: leftCx, y: rect.minY))
+        path.addArc(
+            center: CGPoint(x: leftCx, y: midY),
+            radius: r,
+            startAngle: .degrees(-90),
+            endAngle: .degrees(90),
+            clockwise: false
+        )
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.closeSubpath()
+
+        // Right D (mirrored): flat vertical spine on far right, semicircular curve facing inward (left)
+        path.move(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rightCx, y: rect.minY))
+        path.addArc(
+            center: CGPoint(x: rightCx, y: midY),
+            radius: r,
+            startAngle: .degrees(-90),
+            endAngle: .degrees(90),
+            clockwise: true
+        )
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.closeSubpath()
+
+        return path
+    }
+}
+
 public struct SequoiaSpatialAudioCard: View {
     public let status: SpatialAudioStatus
     public let isConnected: Bool
+    public let isPausedByStereoHFP: Bool
+    public let isAACPSessionActive: Bool
     public let onSelectMode: (SpatialAudioMode) -> Void
+    public let onOpenAccessibilitySettings: () -> Void
+    public let onEndAACPSession: (() -> Void)?
+
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(
         status: SpatialAudioStatus,
         isConnected: Bool,
-        onSelectMode: @escaping (SpatialAudioMode) -> Void
+        isPausedByStereoHFP: Bool = false,
+        isAACPSessionActive: Bool = false,
+        onSelectMode: @escaping (SpatialAudioMode) -> Void,
+        onOpenAccessibilitySettings: @escaping () -> Void = {
+            SpatialAudioController.openHeadTrackingAccessibilitySettings()
+        },
+        onEndAACPSession: (() -> Void)? = nil
     ) {
         self.status = status
         self.isConnected = isConnected
+        self.isPausedByStereoHFP = isPausedByStereoHFP
+        self.isAACPSessionActive = isAACPSessionActive
         self.onSelectMode = onSelectMode
+        self.onOpenAccessibilitySettings = onOpenAccessibilitySettings
+        self.onEndAACPSession = onEndAACPSession
     }
 
     private var isInteractive: Bool {
         isConnected && status.isAvailable
+    }
+
+    private var subtitleText: String {
+        if !isConnected { return "Disconnected" }
+        if !status.isAvailable && isPausedByStereoHFP { return "Paused (Stereo HFP)" }
+        return status.statusSubtitle
+    }
+
+    private var showDolbyLogo: Bool {
+        isConnected && status.isDolbyFormat
+    }
+
+    @ViewBuilder
+    private var spatialSubtitleView: some View {
+        if showDolbyLogo {
+            let baseLabel = status.formatLabel ?? "Dolby Atmos"
+            if effectiveDisplayedMode == .off {
+                (Text(baseLabel)
+                    .font(.system(size: 11, weight: .light))
+                 + Text(" Available")
+                    .font(.system(size: 10.5, weight: .semibold)))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
+                Text(baseLabel)
+                    .font(.system(size: 11, weight: .light))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        } else {
+            Text(subtitleText)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    private var showHeadTrackBanner: Bool {
+        isConnected && (isAACPSessionActive || status.isHeadTrackingDisabledByAccessibility || status.headTrackingBlockedByAppName != nil)
+    }
+
+    private var effectiveDisplayedMode: SpatialAudioMode {
+        // While SequoiaPods holds AACP (PSM 0x1001), bluetoothd receives zero 0x0E head-tracking IMU frames
+        // even if coreaudiod still reports htst == 1; reflect Fixed rather than falsely highlighting Head Tracked.
+        if isAACPSessionActive && status.mode == .headTracked {
+            return .fixed
+        }
+        return status.mode
+    }
+
+    private var warningTint: Color {
+        colorScheme == .dark
+            ? Color(nsColor: .systemYellow)
+            : Color(red: 0.72, green: 0.50, blue: 0.0)
     }
 
     public var body: some View {
@@ -575,21 +1681,127 @@ public struct SequoiaSpatialAudioCard: View {
                     .font(.system(size: 12, weight: .semibold))
                     .lineLimit(1)
                 Spacer()
-                Text(isConnected ? status.statusSubtitle : "Disconnected")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    if showDolbyLogo {
+                        DolbyLogoMark()
+                            .frame(width: 12.5, height: 8.5)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    spatialSubtitleView
+                }
             }
             .transaction { $0.animation = nil }
 
-            HStack(spacing: 6) {
-                ForEach(SpatialAudioMode.allCases) { mode in
-                    spatialButton(mode)
+            SequoiaSegmentedSlider(
+                options: SpatialAudioMode.allCases,
+                selection: effectiveDisplayedMode,
+                isEnabled: isInteractive,
+                height: 44,
+                trackCornerRadius: 10,
+                thumbCornerRadius: 8,
+                inset: 2.5,
+                isOptionSelectable: { mode in
+                    !isHeadTrackUnavailable(mode) && !isBlockedByAccessibility(mode)
+                },
+                isOptionDimmed: { mode in
+                    isHeadTrackUnavailable(mode) || isBlockedByAccessibility(mode)
+                },
+                helpText: { mode in
+                    spatialHelpText(for: mode)
+                },
+                accessibilityLabelText: { mode in
+                    "\(status.sectionTitle) \(mode.rawValue)"
+                },
+                onSelect: { mode in
+                    onSelectMode(mode)
+                },
+                onTapBlockedOption: { mode in
+                    if isBlockedByAccessibility(mode) {
+                        onOpenAccessibilitySettings()
+                    }
+                }
+            ) { mode, isHighlighted in
+                VStack(spacing: 3) {
+                    spatialGlyph(for: mode)
+                        .frame(height: 16)
+                        .foregroundStyle(isHighlighted ? Color.white : Color.primary.opacity(0.80))
+                    Text(mode.rawValue)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(isHighlighted ? Color.white : Color.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(height: 12)
+                }
+                .padding(.horizontal, 2)
+            }
+
+            if showHeadTrackBanner {
+                if isAACPSessionActive {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(warningTint)
+                        Text("Head Tracking paused on AACP")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if let onEndAACPSession {
+                            Button("Turn Off") {
+                                onEndAACPSession()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(warningTint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color(nsColor: .systemYellow).opacity(0.16)))
+                        }
+                    }
+                    .padding(.top, 1)
+                    .help("Head Tracking IMU sensors stream over AACP (PSM 0x1001). Your Adaptive Audio settings persist on the AirPods — toggle Adaptive Audio (AACP) off to restore Head Tracking, Handoff, and System Settings battery updates.")
+                } else if let blocker = status.headTrackingBlockedByAppName {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(warningTint)
+                        Text("Head Tracking paused by \(blocker)")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.top, 1)
+                    .help(
+                        blocker == "SoundSource"
+                            ? "SoundSource's Audio Routing Kit (ARK) pauses macOS Head Tracking while processing AirPods audio. Uncheck \"Audio Processing\" under SoundSource → Audio Devices → AirPods → Advanced."
+                            : "\(blocker) (Audio Routing Kit) is holding an active route or default-output capture on your AirPods, which pauses macOS Head Tracking. Disable \(blocker) or remove its AirPods / Default Output route to restore Head Tracking."
+                    )
+                } else {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(warningTint)
+                        Text("Head Tracking is off in Accessibility")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button("Enable…") {
+                            onOpenAccessibilitySettings()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(warningTint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color(nsColor: .systemYellow).opacity(0.16)))
+                    }
+                    .padding(.top, 1)
+                    .help("Enable \"Spatial audio follows head movements\" in System Settings → Accessibility → Audio")
                 }
             }
-            .disabled(!isInteractive)
-            .opacity(isInteractive ? 1.0 : 0.45)
-            .transaction { $0.animation = nil }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -599,48 +1811,33 @@ public struct SequoiaSpatialAudioCard: View {
         )
     }
 
-    @ViewBuilder
-    private func spatialButton(_ mode: SpatialAudioMode) -> some View {
-        let isSelected = isInteractive && (status.mode == mode)
-        let isHeadTrackDisabled = (mode == .headTracked && !status.isHeadTrackingAvailable)
-        Button {
-            guard isInteractive && !isHeadTrackDisabled else { return }
-            onSelectMode(mode)
-        } label: {
-            VStack(spacing: 3.5) {
-                spatialGlyph(for: mode)
-                    .frame(height: 16)
-                    .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.80))
-                Text(mode.rawValue)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(isSelected ? Color.white : Color.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .frame(height: 12)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 42)
-            .padding(.horizontal, 2)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.07))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(Color.primary.opacity(isSelected ? 0.0 : 0.10), lineWidth: 0.7)
-                    )
-            )
-            .contentShape(Rectangle())
+    private func isBlockedByAACP(_ mode: SpatialAudioMode) -> Bool {
+        mode == .headTracked && isAACPSessionActive
+    }
+
+    private func isBlockedByARK(_ mode: SpatialAudioMode) -> Bool {
+        mode == .headTracked && !isBlockedByAACP(mode) && status.headTrackingBlockedByAppName != nil
+    }
+
+    private func isBlockedByAccessibility(_ mode: SpatialAudioMode) -> Bool {
+        mode == .headTracked && !isBlockedByAACP(mode) && status.isHeadTrackingDisabledByAccessibility && !isBlockedByARK(mode)
+    }
+
+    private func isHeadTrackUnavailable(_ mode: SpatialAudioMode) -> Bool {
+        mode == .headTracked && (isBlockedByAACP(mode) || isBlockedByARK(mode) || (!status.isHeadTrackingAvailable && !isBlockedByAccessibility(mode)))
+    }
+
+    private func spatialHelpText(for mode: SpatialAudioMode) -> String {
+        if isBlockedByAACP(mode) {
+            return "Head Tracking requires macOS bluetoothd to hold AACP (PSM 0x1001). Toggle Adaptive Audio (AACP) off to use Head Tracked Spatial Audio."
         }
-        .buttonStyle(.plain)
-        .transaction { $0.animation = nil }
-        .disabled(isHeadTrackDisabled)
-        .opacity(isHeadTrackDisabled ? 0.5 : 1.0)
-        .help(
-            isHeadTrackDisabled && status.isHeadTrackingDisabledByAccessibility
-                ? "Head Tracking is turned off in System Settings → Accessibility → Audio (Follow Mac)"
-                : "\(status.sectionTitle): \(mode.rawValue)"
-        )
-        .accessibilityLabel("\(status.sectionTitle) \(mode.rawValue)")
+        if isBlockedByARK(mode) {
+            return "Head Tracking is paused by \(status.headTrackingBlockedByAppName ?? "ARK") while processing AirPods audio"
+        }
+        if isBlockedByAccessibility(mode) {
+            return "Click to enable \"Spatial audio follows head movements\" in System Settings → Accessibility → Audio"
+        }
+        return "\(status.sectionTitle): \(mode.rawValue)"
     }
 
     @ViewBuilder
@@ -657,7 +1854,18 @@ public struct SequoiaSpatialAudioCard: View {
     }
 }
 
-// MARK: - Sequoia-style Volume Slider (Control Center "Sound", Real-Time CoreAudio Listener + Snappy Spring)
+private func performSliderScratchHaptic(_ event: SliderScratchHapticEngine.Event) {
+    switch event {
+    case .none:
+        break
+    case .scratchTick:
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    case .majorDetent:
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+    }
+}
+
+// MARK: - Sequoia-style Volume Slider (Control Center "Sound", Real-Time CoreAudio Listener, No Haptics)
 
 public struct SequoiaVolumeSlider: View {
     @ObservedObject private var volumeObserver = SystemVolumeObserver.shared
@@ -697,12 +1905,15 @@ public struct SequoiaVolumeSlider: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { g in
+                            let raw = min(1, max(0, Double(g.location.x / max(w, 1))))
+                            let next = raw <= 0.005 ? 0.0 : (raw >= 0.995 ? 1.0 : raw)
                             dragging = true
-                            let next = min(1, max(0, Double(g.location.x / max(w, 1))))
                             displayedVolume = next
                             volumeObserver.setVolume(next)
                         }
-                        .onEnded { _ in dragging = false }
+                        .onEnded { _ in
+                            dragging = false
+                        }
                 )
             }
             .frame(height: 22)
@@ -727,94 +1938,6 @@ public struct SequoiaVolumeSlider: View {
     }
 }
 
-/// Frame-stepped ProMotion drawer that smoothly interpolates its real SwiftUI layout height
-/// (`0 <-> 58`) on every display vsync so `MenuBarExtra`'s `NSWindow` glides open/closed in
-/// exact lockstep with zero content squash, zero flying buttons, and a composited 100%-opaque thumb.
-private struct SmoothAdaptiveDrawer: View {
-    let isExpanded: Bool
-    let ancStrength: Int
-    let onChange: (Int, Bool) -> Void
-
-    private static let expandedHeight: CGFloat = 58
-    private static let duration: TimeInterval = 0.18
-
-    @State private var fromHeight: CGFloat = 0
-    @State private var toHeight: CGFloat = 0
-    @State private var startDate: Date = .distantPast
-    @State private var isAnimating: Bool = false
-    @State private var didInitialize: Bool = false
-
-    private func height(at date: Date) -> CGFloat {
-        guard isAnimating else { return toHeight }
-        let elapsed = date.timeIntervalSince(startDate)
-        let t = max(0.0, min(1.0, elapsed / Self.duration))
-        // Smooth cubic ease-out: snappy launch, crisp settle with zero overshoot.
-        let eased = 1.0 - pow(1.0 - t, 3.0)
-        return fromHeight + (toHeight - fromHeight) * CGFloat(eased)
-    }
-
-    var body: some View {
-        TimelineView(.animation(paused: !isAnimating)) { timeline in
-            let currentH = didInitialize ? height(at: timeline.date) : (isExpanded ? Self.expandedHeight : 0)
-            let progress = max(0.0, min(1.0, Double(currentH / Self.expandedHeight)))
-            let isDone = isAnimating && timeline.date.timeIntervalSince(startDate) >= Self.duration
-
-            Group {
-                if currentH > 0.5 {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Divider()
-                            .padding(.top, 8)
-                        SequoiaAdaptiveSlider(
-                            ancStrength: ancStrength,
-                            showHeader: false,
-                            isGreyedOut: false,
-                            onChange: onChange
-                        )
-                    }
-                    .frame(height: Self.expandedHeight, alignment: .top)
-                    // Composite into a single layer BEFORE fading opacity so the white circular
-                    // thumb stays 100% solid opaque (the red track never bleeds through it).
-                    .compositingGroup()
-                    .opacity(progress)
-                }
-            }
-            .frame(height: currentH, alignment: .top)
-            .clipped()
-            .allowsHitTesting(isExpanded && progress > 0.85)
-            .transaction { $0.animation = nil }
-            .onChange(of: isDone) { _, done in
-                if done {
-                    fromHeight = toHeight
-                    isAnimating = false
-                }
-            }
-        }
-        .onAppear {
-            let initial: CGFloat = isExpanded ? Self.expandedHeight : 0
-            fromHeight = initial
-            toHeight = initial
-            isAnimating = false
-            didInitialize = true
-        }
-        .onChange(of: isExpanded) { _, expanded in
-            let now = Date()
-            let current = didInitialize ? height(at: now) : (expanded ? 0 : Self.expandedHeight)
-            let target: CGFloat = expanded ? Self.expandedHeight : 0
-            didInitialize = true
-            guard abs(current - target) > 0.5 else {
-                fromHeight = target
-                toHeight = target
-                isAnimating = false
-                return
-            }
-            fromHeight = current
-            toHeight = target
-            startDate = now
-            isAnimating = true
-        }
-    }
-}
-
 // MARK: - Apple-Style "Customize Adaptive Audio" Slider (More Noise · Default · Less Noise)
 //
 // Wire byte on AACP 0x2E (`AUTO_ANC_STRENGTH`):
@@ -831,7 +1954,16 @@ public struct SequoiaAdaptiveSlider: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var localStrength: Double? = nil
     @State private var isDragging: Bool = false
-    @State private var lastHapticDetent: Int? = nil
+    @State private var dragInitialStrength: Double = 50
+    @State private var hapticEngine = SliderScratchHapticEngine(
+        slowScratchStep: 0.15,
+        fastScratchStep: 0.018,
+        slowVelocityThreshold: 0.35,
+        fastVelocityThreshold: 2.20,
+        minScratchInterval: 0.016,
+        majorDetents: [0.0, 0.5, 1.0],
+        detentTolerance: 0.004
+    )
 
     public init(
         ancStrength: Int,
@@ -881,15 +2013,8 @@ public struct SequoiaAdaptiveSlider: View {
         return clamped.rounded()
     }
 
-    private func detentFor(_ value: Int) -> Int? {
-        if value == 0 || value == 50 || value == 100 {
-            return value
-        }
-        return nil
-    }
-
     private func fireDetentHaptic() {
-        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        performSliderScratchHaptic(.majorDetent)
     }
 
     private func selectPreset(_ targetANC: Int) {
@@ -976,23 +2101,18 @@ public struct SequoiaAdaptiveSlider: View {
                                 let rawFraction = (value.location.x - thumbRadius) / usableWidth
                                 let snapped = snapStrength(Double(rawFraction) * 100.0)
                                 let snappedInt = Int(snapped)
-                                let detent = detentFor(snappedInt)
 
                                 if !isDragging {
                                     isDragging = true
-                                    // Don't buzz on grabbing the thumb where it already sits;
-                                    // do fire a single haptic click if clicking directly onto a new detent.
-                                    let initialDetent = detentFor(Int(snapStrength(Double(ancStrength))))
-                                    if let detent, detent != initialDetent {
-                                        fireDetentHaptic()
-                                    }
-                                    lastHapticDetent = detent
-                                } else if detent != lastHapticDetent {
-                                    if detent != nil {
-                                        fireDetentHaptic()
-                                    }
-                                    lastHapticDetent = detent
+                                    dragInitialStrength = snapStrength(Double(ancStrength))
                                 }
+
+                                let haptic = hapticEngine.update(
+                                    value: snapped / 100.0,
+                                    initialValue: dragInitialStrength / 100.0,
+                                    timestamp: ProcessInfo.processInfo.systemUptime
+                                )
+                                performSliderScratchHaptic(haptic)
 
                                 localStrength = snapped
                                 onChange(snappedInt, false)
@@ -1001,7 +2121,7 @@ public struct SequoiaAdaptiveSlider: View {
                                 let rawFraction = (value.location.x - thumbRadius) / usableWidth
                                 let snapped = snapStrength(Double(rawFraction) * 100.0)
                                 isDragging = false
-                                lastHapticDetent = nil
+                                hapticEngine.end()
                                 localStrength = nil
                                 onChange(Int(snapped), true)
                             }

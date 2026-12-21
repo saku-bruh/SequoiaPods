@@ -74,11 +74,225 @@ public final class SpatialAudioController: ObservableObject {
     private var systemListenerBlock: AudioObjectPropertyListenerBlock?
     private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var optimisticMode: SpatialAudioMode?
+    private var optimisticBaseStatus: SpatialAudioStatus?
     private var optimisticHoldUntil: Date = .distantPast
     private var pendingConfirmWorkItem: DispatchWorkItem?
+    private var lastModeWriteMode: SpatialAudioMode?
+    private var lastModeWriteUptime: TimeInterval = -.infinity
+    private var appActiveObserver: NSObjectProtocol?
+    private var lastStuckHeadTrackingRestoreUptime: TimeInterval = -.infinity
+    private var arkRejectedRestoreUntilUptime: TimeInterval = -.infinity
+    private static var lastSettingsOpenUptime: TimeInterval = -.infinity
 
     private init() {
         installSystemListeners()
+        installAccessibilityHeadTrackingObserver()
+        appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refresh()
+            }
+        }
+    }
+
+    private func installAccessibilityHeadTrackingObserver() {
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        CFNotificationCenterAddObserver(
+            center,
+            observer,
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                let controller = Unmanaged<SpatialAudioController>.fromOpaque(observer).takeUnretainedValue()
+                Task { @MainActor in
+                    controller.refresh()
+                }
+            },
+            "com.apple.accessibility.SpatialAudioHeadTracking.notification" as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+
+    /// Reads macOS Accessibility's "Spatial audio follows head movements" toggle (`AXSSpatialAudioHeadTracking`)
+    /// directly via `/usr/lib/libAccessibility.dylib` (`0` = Off, `3` = On), synchronizing `cfprefsd` first
+    /// so external writes (e.g. System Settings or `arkaudiod`) are reflected immediately.
+    public nonisolated static func isAccessibilityHeadTrackingDisabled() -> Bool {
+        CFPreferencesAppSynchronize("com.apple.Accessibility" as CFString)
+        typealias GetterFn = @convention(c) () -> UInt8
+        guard let handle = dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY | RTLD_NOLOAD)
+                ?? dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY),
+              let sym = dlsym(handle, "_AXSSpatialAudioHeadTracking") else {
+            return false
+        }
+        let getter = unsafeBitCast(sym, to: GetterFn.self)
+        return getter() == 0
+    }
+
+    /// Updates macOS Accessibility's "Spatial audio follows head movements" toggle via
+    /// `/usr/lib/libAccessibility.dylib` (`3` = On, `0` = Off). Used only to recover a stuck `0`
+    /// left behind when `arkaudiod` saved `ecUserSpatialPreferenceKey = 1` and no ARK client or
+    /// virtual device is actively using the AirPods.
+    @discardableResult
+    public nonisolated static func setAccessibilityHeadTrackingEnabled(_ enabled: Bool) -> Bool {
+        typealias SetterFn = @convention(c) (UInt8) -> Void
+        guard let handle = dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY | RTLD_NOLOAD)
+                ?? dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY),
+              let sym = dlsym(handle, "_AXSSetSpatialAudioHeadTracking") else {
+            return false
+        }
+        let setter = unsafeBitCast(sym, to: SetterFn.self)
+        setter(enabled ? 3 : 0)
+        CFPreferencesAppSynchronize("com.apple.Accessibility" as CFString)
+        return true
+    }
+
+    /// Pure parser for Rogue Amoeba `com.rogueamoeba.arkaudiod`'s persistent `virtual-devices`
+    /// dictionary (e.g. Loopback virtual devices). Returns the human-readable virtual device name
+    /// if any persistent player or source references the AirPods output UID directly (`"uid":"..."`)
+    /// or captures the system Default Output (`"od":true`) while AirPods are the active default output.
+    public nonisolated static func detectBlockingARKVirtualDeviceName(
+        virtualDevices: [String: Any],
+        airPodsOutputUID: String,
+        isAirPodsDefaultOutput: Bool
+    ) -> String? {
+        let uidNeedle = "\"uid\":\"\(airPodsOutputUID.lowercased())\""
+        for (_, rawEntry) in virtualDevices.sorted(by: { $0.key < $1.key }) {
+            guard let dev = rawEntry as? [String: Any] else { continue }
+            let name = (dev["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Loopback"
+            for listKey in ["players", "sources"] {
+                guard let items = dev[listKey] as? [[String: Any]] else { continue }
+                for item in items {
+                    guard let dref = (item["dref"] as? String)?.lowercased() else { continue }
+                    if !airPodsOutputUID.isEmpty && dref.contains(uidNeedle) {
+                        return name
+                    }
+                    if isAirPodsDefaultOutput && dref.contains("\"od\":true") {
+                        return name
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Returns whether `arkaudiod` remembers that the user's real Accessibility Head Tracking
+    /// preference (`ecUserSpatialPreferenceKey`) is ON.
+    public nonisolated static func doesARKRememberHeadTrackingEnabled() -> Bool {
+        CFPreferencesAppSynchronize("com.rogueamoeba.arkaudiod" as CFString)
+        guard let rawPref = CFPreferencesCopyAppValue(
+            "ecUserSpatialPreferenceKey" as CFString,
+            "com.rogueamoeba.arkaudiod" as CFString
+        ) else {
+            return false
+        }
+        if let num = rawPref as? NSNumber { return num.intValue != 0 }
+        if let flag = rawPref as? Bool { return flag }
+        return false
+    }
+
+    /// Returns `true` when SoundSource's "Audio Processing" checkbox is unchecked for this output
+    /// device (`SSAudioDeviceIgnoredOverrideKey == true` in `com.rogueamoeba.device-overrides`).
+    public nonisolated static func isSoundSourceAudioProcessingDisabled(forOutputUID outputUID: String) -> Bool {
+        guard !outputUID.isEmpty else { return false }
+        let domain = "com.rogueamoeba.device-overrides" as CFString
+        CFPreferencesAppSynchronize(domain)
+        let directKey = "{\"i\":false,\"uid\":\"\(outputUID)\"}" as CFString
+        if let dict = CFPreferencesCopyAppValue(directKey, domain) as? [String: Any],
+           let flag = dict["SSAudioDeviceIgnoredOverrideKey"] as? NSNumber {
+            return flag.boolValue
+        }
+        return false
+    }
+
+    /// Detects whether Rogue Amoeba's Audio Routing Kit (`arkaudiod`, used by SoundSource, Loopback,
+    /// and Audio Hijack) is currently forcing `AXSSpatialAudioHeadTracking = 0` even though the user's
+    /// real Accessibility preference (`ecUserSpatialPreferenceKey`) is ON.
+    ///
+    /// Returns the specific blocking virtual device (e.g. `"Loopback Audio"`) or running client app
+    /// (`"SoundSource"`, `"Audio Hijack"`, `"Loopback"`), or `nil` if nothing known is holding an
+    /// active ARK route to the AirPods (allowing one-shot recovery of a stuck `0` preference).
+    public nonisolated static func detectARKHeadTrackingOverrideAppName(
+        airPodsOutputUID: String = "",
+        isAirPodsDefaultOutput: Bool = false
+    ) -> String? {
+        guard isProcessRunning(named: "arkaudiod") else { return nil }
+        guard doesARKRememberHeadTrackingEnabled() else { return nil }
+
+        // 1. Persistent ARK virtual devices (e.g. Loopback Audio) stay active in `arkaudiod`
+        //    even when Loopback, SoundSource, and SoundProfile are all quit.
+        if let vds = CFPreferencesCopyAppValue(
+            "virtual-devices" as CFString,
+            "com.rogueamoeba.arkaudiod" as CFString
+        ) as? [String: Any],
+           let blockingVD = detectBlockingARKVirtualDeviceName(
+               virtualDevices: vds,
+               airPodsOutputUID: airPodsOutputUID,
+               isAirPodsDefaultOutput: isAirPodsDefaultOutput
+           ) {
+            return blockingVD
+        }
+
+        // 2. Running ARK host apps. Prioritize non-excluded SoundSource, then Audio Hijack / Loopback,
+        //    then SoundSource even if ignored (e.g. per-app redirect targeting AirPods).
+        let ssRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.rogueamoeba.soundsource").isEmpty
+        if ssRunning && !isSoundSourceAudioProcessingDisabled(forOutputUID: airPodsOutputUID) {
+            return "SoundSource"
+        }
+        let otherClients: [(bundleID: String, displayName: String)] = [
+            ("com.rogueamoeba.audiohijack", "Audio Hijack"),
+            ("com.rogueamoeba.Loopback", "Loopback")
+        ]
+        for client in otherClients {
+            if !NSRunningApplication.runningApplications(withBundleIdentifier: client.bundleID).isEmpty {
+                return client.displayName
+            }
+        }
+        if ssRunning {
+            return "SoundSource"
+        }
+        return nil
+    }
+
+    private nonisolated static func isProcessRunning(named targetName: String) -> Bool {
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return false }
+        var pids = [pid_t](repeating: 0, count: Int(count) * 2)
+        let bytes = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        guard bytes > 0 else { return false }
+        let actual = Int(bytes) / MemoryLayout<pid_t>.size
+        var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        for i in 0..<actual where pids[i] > 0 {
+            let len = proc_name(pids[i], &buf, UInt32(buf.count))
+            if len > 0, String(cString: buf) == targetName {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Opens System Settings directly to Accessibility → Audio → "Spatial audio follows head movements"
+    /// using macOS Sequoia's official `AX_SPATIAL_AUDIO_FOLLOWS_HEAD` / `AX_FEATURE_AUDIO` deep links
+    /// (debounced so rapid clicks never hammer System Settings or Hearing Devices).
+    public nonisolated static func openHeadTrackingAccessibilitySettings() {
+        let candidates = [
+            "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?AX_SPATIAL_AUDIO_FOLLOWS_HEAD",
+            "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?AX_FEATURE_AUDIO",
+            "x-apple.systempreferences:com.apple.Accessibility-Settings.extension"
+        ]
+        Task { @MainActor in
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastSettingsOpenUptime >= 1.0 else { return }
+            lastSettingsOpenUptime = now
+            for raw in candidates {
+                if let url = URL(string: raw), NSWorkspace.shared.open(url) {
+                    return
+                }
+            }
+        }
     }
 
     public func configure(macAddress: String) {
@@ -118,11 +332,55 @@ public final class SpatialAudioController: ObservableObject {
         let spfi = getUInt32Property(devID, selector: FourCC.spfi) ?? 0
         let acsc = getUInt32Property(devID, selector: FourCC.acsc) ?? 0
 
+        let airPodsOutputUID = getCFStringProperty(devID, selector: kAudioDevicePropertyDeviceUID) ?? ""
+        let defaultOutputID = getUInt32Property(AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDefaultOutputDevice)
+        let isAirPodsDefaultOutput = (defaultOutputID == devID)
+
         let hasLiveClient = acsc > 0 && Self.isValidSpatialClientPID(acsc)
         let isAvailable = (spap != 0) && (spav != 0 || spsv != 0) && hasLiveClient
         let isMultichannel = (spav != 0) && (spsv == 0 || spnc > 2 || spfi == FourCC.qc3 || spfi == FourCC.ec3 || spfi == FourCC.ac3 || spfi == FourCC.apac)
-        let headTrackingEnabled = (htav != 0) && (htac != 0)
-        let headTrackingBlocked = (htav != 0) && (htac == 0)
+        var axDisabled = Self.isAccessibilityHeadTrackingDisabled()
+        var effectiveHtac = htac
+        var arkBlockerName: String? = nil
+
+        if axDisabled || effectiveHtac == 0 {
+            let detectedBlocker = Self.detectARKHeadTrackingOverrideAppName(
+                airPodsOutputUID: airPodsOutputUID,
+                isAirPodsDefaultOutput: isAirPodsDefaultOutput
+            )
+            let now = ProcessInfo.processInfo.systemUptime
+            if let detectedBlocker {
+                arkBlockerName = detectedBlocker
+            } else if axDisabled
+                        && Self.isProcessRunning(named: "arkaudiod")
+                        && Self.doesARKRememberHeadTrackingEnabled() {
+                // No known ARK client or virtual device is targeting AirPods, yet `AXSSpatialAudioHeadTracking`
+                // was left stuck at 0 after an earlier arkaudiod restart/crash. Recover it once (with 30s
+                // backoff if arkaudiod actively reverts it within 400ms).
+                if now < arkRejectedRestoreUntilUptime {
+                    arkBlockerName = "Audio Routing Kit"
+                } else if (now - lastStuckHeadTrackingRestoreUptime) >= 30.0 {
+                    lastStuckHeadTrackingRestoreUptime = now
+                    if Self.setAccessibilityHeadTrackingEnabled(true) {
+                        axDisabled = Self.isAccessibilityHeadTrackingDisabled()
+                        if !axDisabled {
+                            effectiveHtac = getUInt32Property(devID, selector: FourCC.htac) ?? 1
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                            guard let self else { return }
+                            if Self.isAccessibilityHeadTrackingDisabled() {
+                                self.arkRejectedRestoreUntilUptime = ProcessInfo.processInfo.systemUptime + 30.0
+                            }
+                            self.refresh()
+                        }
+                    }
+                }
+            }
+        }
+
+        let accessibilityAllowed = (effectiveHtac != 0) && !axDisabled
+        let headTrackingEnabled = (htav != 0) && accessibilityAllowed
+        let headTrackingBlocked = !accessibilityAllowed && (arkBlockerName == nil)
 
         let spatialEnabled: Bool = {
             if !isAvailable { return false }
@@ -139,7 +397,7 @@ public final class SpatialAudioController: ObservableObject {
 
         let formatLabel: String? = {
             guard isAvailable else { return nil }
-            if spfi == FourCC.qc3 || spfi == FourCC.ec3 || spfi == FourCC.apac {
+            if spfi == FourCC.qc3 || spfi == FourCC.ec3 {
                 return "Dolby Atmos"
             }
             if spfi == FourCC.ac3 {
@@ -157,10 +415,26 @@ public final class SpatialAudioController: ObservableObject {
             isMultichannel: isMultichannel,
             isHeadTrackingAvailable: headTrackingEnabled,
             isHeadTrackingDisabledByAccessibility: headTrackingBlocked,
+            headTrackingBlockedByAppName: arkBlockerName,
             mode: resolvedMode,
             channelCount: spnc,
             formatLabel: formatLabel
         )
+
+        // When toggling Spatial Audio (especially Off -> Fixed/Head Tracked on a Dolby Atmos track),
+        // Apple Music / CoreAudio tears down and reopens the audio stream for ~150-400 ms, briefly
+        // reporting `isAvailable == false` (flashing "Paused (Stereo HFP)" / "Not Playing") or a
+        // transient non-Dolby Stereo stream before the Atmos decoder re-attaches. Hold the
+        // optimistic status across that brief renegotiation window so the UI never flickers.
+        if Date() < optimisticHoldUntil, let held = optimisticBaseStatus {
+            if !next.isAvailable {
+                return
+            }
+            if held.isDolbyFormat && !next.isDolbyFormat {
+                return
+            }
+        }
+
         if next != status {
             status = next
         }
@@ -168,6 +442,10 @@ public final class SpatialAudioController: ObservableObject {
 
     @discardableResult
     public func setMode(_ mode: SpatialAudioMode) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if mode == lastModeWriteMode && (now - lastModeWriteUptime) < 0.12 {
+            return true
+        }
         guard let devID = resolveAirPodsOutputDeviceID() else { return false }
 
         // Always re-verify live HAL state right before AudioObjectSetPropertyData so we NEVER
@@ -186,7 +464,8 @@ public final class SpatialAudioController: ObservableObject {
         if mode == .headTracked {
             let htav = getUInt32Property(devID, selector: FourCC.htav) ?? 0
             let htac = getUInt32Property(devID, selector: FourCC.htac) ?? 1
-            guard htav != 0 && htac != 0 else {
+            let accessibilityAllowed = (htac != 0) && !Self.isAccessibilityHeadTrackingDisabled()
+            guard htav != 0 && accessibilityAllowed else {
                 refresh()
                 return false
             }
@@ -217,22 +496,28 @@ public final class SpatialAudioController: ObservableObject {
             return false
         }
 
-        // BTAudioHALPlugin debounces UI readback by ~250ms (`delaySpatialUIUpdate`); hold optimistic UI briefly.
+        // BTAudioHALPlugin debounces UI readback by ~250ms (`delaySpatialUIUpdate`) and Apple Music
+        // may take ~300-500ms to swap decoders between stereo downmix and Dolby Atmos; hold optimistic
+        // UI across that brief stream renegotiation so "Stereo" / "Paused (Stereo HFP)" never flashes.
+        lastModeWriteMode = mode
+        lastModeWriteUptime = now
         optimisticMode = mode
-        optimisticHoldUntil = Date().addingTimeInterval(0.65)
+        optimisticHoldUntil = Date().addingTimeInterval(0.90)
         var updated = status
         updated.mode = mode
+        optimisticBaseStatus = updated
         status = updated
 
         pendingConfirmWorkItem?.cancel()
         let confirm = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.optimisticMode = nil
+            self.optimisticBaseStatus = nil
             self.optimisticHoldUntil = .distantPast
             self.refresh()
         }
         pendingConfirmWorkItem = confirm
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.70, execute: confirm)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.95, execute: confirm)
         return true
     }
 

@@ -72,7 +72,7 @@ public enum ListeningMode: UInt8, CaseIterable, Codable, Sendable, Identifiable 
     public var title: String {
         switch self {
         case .off: return "Off"
-        case .anc: return "Noise Cancellation"
+        case .anc: return "ANC"
         case .transparency: return "Transparency"
         case .adaptive: return "Adaptive"
         }
@@ -159,6 +159,9 @@ public struct SpatialAudioStatus: Equatable, Sendable {
     public var isMultichannel: Bool
     public var isHeadTrackingAvailable: Bool
     public var isHeadTrackingDisabledByAccessibility: Bool
+    /// Non-nil when Rogue Amoeba's Audio Routing Kit (`arkaudiod`, e.g. SoundSource / Loopback)
+    /// is overriding `AXSSpatialAudioHeadTracking = 0` while processing AirPods audio.
+    public var headTrackingBlockedByAppName: String?
     public var mode: SpatialAudioMode
     public var channelCount: Int
     public var formatLabel: String?
@@ -169,6 +172,7 @@ public struct SpatialAudioStatus: Equatable, Sendable {
         isMultichannel: Bool = false,
         isHeadTrackingAvailable: Bool = false,
         isHeadTrackingDisabledByAccessibility: Bool = false,
+        headTrackingBlockedByAppName: String? = nil,
         mode: SpatialAudioMode = .off,
         channelCount: Int = 0,
         formatLabel: String? = nil
@@ -178,6 +182,7 @@ public struct SpatialAudioStatus: Equatable, Sendable {
         self.isMultichannel = isMultichannel
         self.isHeadTrackingAvailable = isHeadTrackingAvailable
         self.isHeadTrackingDisabledByAccessibility = isHeadTrackingDisabledByAccessibility
+        self.headTrackingBlockedByAppName = headTrackingBlockedByAppName
         self.mode = mode
         self.channelCount = channelCount
         self.formatLabel = formatLabel
@@ -190,10 +195,24 @@ public struct SpatialAudioStatus: Equatable, Sendable {
 
     public var statusSubtitle: String {
         guard isAvailable else { return "Not Playing" }
+        if isDolbyFormat && mode == .off {
+            return "\(formatLabel ?? "Dolby Atmos") Available"
+        }
         if let formatLabel, !formatLabel.isEmpty {
             return formatLabel
         }
         return isMultichannel ? "Multichannel" : "Stereo"
+    }
+
+    /// True ONLY when an active Dolby track (`Dolby Atmos` / `Dolby Audio`) is playing.
+    public var isDolbyFormat: Bool {
+        guard isAvailable, let formatLabel else { return false }
+        return formatLabel.localizedCaseInsensitiveContains("Dolby")
+    }
+
+    /// True when Dolby Spatial Audio is actively engaged (`Fixed` or `Head Tracked`, not `Off`).
+    public var isDolbyActive: Bool {
+        isDolbyFormat && mode != .off
     }
 }
 
@@ -211,6 +230,7 @@ public enum AACPControlCommandID: UInt8, Sendable {
     case oneBudANCMode             = 0x1B
     case stemClickSpeed            = 0x17
     case stemPressAndHoldDuration  = 0x18
+    case chimeVolume               = 0x1F
     case volumeSwipeLength         = 0x23
     case callManagementConfig      = 0x24
     case volumeSwipeConfig         = 0x25
@@ -228,6 +248,7 @@ public enum AACPControlCommandID: UInt8, Sendable {
     case ppeToggleConfig           = 0x37
     case ppeCapLevelConfig         = 0x38
     case rawGesturesConfig         = 0x39
+    case dynamicEndOfCharge        = 0x3B
     case inCaseToneVolume          = 0x40
 }
 
@@ -296,6 +317,154 @@ public enum StemPressType: UInt8, Codable, Sendable {
 public enum HeadGestureType: String, Codable, Sendable {
     case nodYes = "Nod (Yes)"
     case shakeNo = "Shake (No)"
+}
+
+// MARK: - Graphical EQ / Custom EQ (AACP Opcode 0x63)
+
+/// 3-Band Hardware Graphical EQ (`AACP Opcode 0x63`, `CUSTOM_EQ`).
+/// Wire format: `04 00 04 00 63 00 05 00 01 <state> <low> <mid> <high>`
+/// where `state`: `0x01` = Off (Recommended/Flat), `0x02` = Custom Enabled,
+/// and `low`, `mid`, `high` are in `0...100` (`50` = neutral).
+public struct CustomEQSettings: Codable, Sendable, Equatable {
+    public enum Preset: String, CaseIterable, Identifiable, Sendable {
+        case flat      = "Flat"
+        case bassBoost = "Bass"
+        case vocal     = "Vocal"
+        case treble    = "Treble"
+        case vShape    = "V-Shape"
+        case lateNight = "Night"
+
+        public var id: String { rawValue }
+
+        public var bands: (low: Int, mid: Int, high: Int) {
+            switch self {
+            case .flat:      return (50, 50, 50)
+            case .bassBoost: return (78, 50, 52)
+            case .vocal:     return (42, 74, 58)
+            case .treble:    return (48, 54, 78)
+            case .vShape:    return (74, 38, 74)
+            case .lateNight: return (36, 62, 42)
+            }
+        }
+    }
+
+    public var isEnabled: Bool
+    public var low: Int
+    public var mid: Int
+    public var high: Int
+
+    public init(isEnabled: Bool = false, low: Int = 50, mid: Int = 50, high: Int = 50) {
+        self.isEnabled = isEnabled
+        self.low = max(0, min(100, low))
+        self.mid = max(0, min(100, mid))
+        self.high = max(0, min(100, high))
+    }
+
+    public var wireStateByte: UInt8 {
+        isEnabled ? 0x02 : 0x01
+    }
+
+    public var isFlat: Bool {
+        low == 50 && mid == 50 && high == 50
+    }
+
+    public var matchingPreset: Preset? {
+        Preset.allCases.first { preset in
+            let b = preset.bands
+            return b.low == low && b.mid == mid && b.high == high
+        }
+    }
+
+    public func applying(_ preset: Preset, enabled: Bool = true) -> CustomEQSettings {
+        let b = preset.bands
+        return CustomEQSettings(isEnabled: enabled, low: b.low, mid: b.mid, high: b.high)
+    }
+}
+
+// MARK: - Stem, Touch & Call Control Accessibility Settings
+
+/// Stem Press Speed (`AACP 0x09` control cmd `0x17` `DOUBLE_CLICK_INTERVAL`).
+public enum StemPressSpeed: UInt8, CaseIterable, Codable, Sendable, Identifiable {
+    case `default` = 0x00
+    case slower    = 0x01
+    case slowest   = 0x02
+
+    public var id: UInt8 { rawValue }
+
+    public var title: String {
+        switch self {
+        case .default: return "Default"
+        case .slower:  return "Slower"
+        case .slowest: return "Slowest"
+        }
+    }
+}
+
+/// Stem Press & Hold Duration (`AACP 0x09` control cmd `0x18` `CLICK_HOLD_INTERVAL`).
+public enum StemPressHoldDuration: UInt8, CaseIterable, Codable, Sendable, Identifiable {
+    case `default` = 0x00
+    case shorter   = 0x01
+    case shortest  = 0x02
+
+    public var id: UInt8 { rawValue }
+
+    public var title: String {
+        switch self {
+        case .default:  return "Default"
+        case .shorter:  return "Shorter"
+        case .shortest: return "Shortest"
+        }
+    }
+}
+
+/// Volume Swipe Speed (`AACP 0x09` control cmd `0x23` `VOLUME_SWIPE_INTERVAL`).
+public enum VolumeSwipeSpeed: UInt8, CaseIterable, Codable, Sendable, Identifiable {
+    case `default` = 0x00
+    case longer    = 0x01
+    case longest   = 0x02
+
+    public var id: UInt8 { rawValue }
+
+    public var title: String {
+        switch self {
+        case .default: return "Default"
+        case .longer:  return "Longer"
+        case .longest: return "Longest"
+        }
+    }
+}
+
+/// Call Controls press mapping (`AACP 0x09` control cmd `0x24` `CALL_MANAGEMENT_CONFIG`).
+/// Verified against LibrePods (`AppNavGraph.kt` / `CallControlScreen.kt`):
+/// - `.defaultMapping` (`[0x00, 0x03]`): Press Once = Mute & Unmute, Press Twice = End Call
+/// - `.flipped` (`[0x00, 0x02]`): Press Once = End Call, Press Twice = Mute & Unmute
+public enum CallControlPressMapping: String, CaseIterable, Codable, Sendable, Identifiable {
+    case defaultMapping = "default"
+    case flipped        = "flipped"
+
+    public var id: String { rawValue }
+
+    public var wireSecondByte: UInt8 {
+        switch self {
+        case .defaultMapping: return 0x03
+        case .flipped:        return 0x02
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .defaultMapping: return "Mute 1× · End 2×"
+        case .flipped:        return "End 1× · Mute 2×"
+        }
+    }
+
+    public var muteLabel: String {
+        self == .defaultMapping ? "Press Once" : "Press Twice"
+    }
+
+    public var endCallLabel: String {
+        self == .defaultMapping ? "Press Twice" : "Press Once"
+    }
 }
 
 // MARK: - Hearing Health & 8-Band Audiogram
@@ -456,6 +625,21 @@ public struct AirPodsPro3State: Codable, Sendable, Equatable {
     public var caseToneVolume: Int
     public var cameraRemoteStemEnabled: Bool
 
+    /// AirPods Pro 3 Optimized Charge Limit (80% DEOC — AACP `0x09` cmd `0x3B`).
+    /// Optional for backwards-compatible Codable decoding of persisted state.
+    public var optimizedChargeLimitEnabled: Bool?
+    /// Local expiration timestamp when "Charge to Full Until Tomorrow" (AACP `0x59`) is active.
+    public var optimizedChargeLimitTempDisabledUntil: Date?
+
+    // LibrePods AACP Extensions (All Optional for backwards-compatible Codable decoding)
+    public var customEQ: CustomEQSettings?
+    public var chimeVolume: Int?
+    public var volumeSwipeEnabled: Bool?
+    public var volumeSwipeSpeed: VolumeSwipeSpeed?
+    public var stemPressSpeed: StemPressSpeed?
+    public var stemPressHoldDuration: StemPressHoldDuration?
+    public var callControlMapping: CallControlPressMapping?
+
     // Heart Rate Monitoring
     public var heartRateMonitoringEnabled: Bool
     public var latestHeartRate: HeartRateSample?
@@ -471,6 +655,47 @@ public struct AirPodsPro3State: Codable, Sendable, Equatable {
 
     public var effectiveWidgetBackgroundStyle: WidgetBackgroundStyle {
         widgetBackgroundStyle ?? .systemGray
+    }
+
+    public var effectiveOptimizedChargeLimitEnabled: Bool {
+        optimizedChargeLimitEnabled ?? true
+    }
+
+    public var isOptimizedChargeLimitTempDisabled: Bool {
+        guard let until = optimizedChargeLimitTempDisabledUntil else { return false }
+        return until > Date()
+    }
+
+    public var isAnyComponentPausedAt80: Bool {
+        isLeftPausedAt80 || isRightPausedAt80 || isCasePausedAt80
+    }
+
+    public var effectiveCustomEQ: CustomEQSettings {
+        customEQ ?? CustomEQSettings()
+    }
+
+    public var effectiveChimeVolume: Int {
+        max(0, min(100, chimeVolume ?? 75))
+    }
+
+    public var effectiveVolumeSwipeEnabled: Bool {
+        volumeSwipeEnabled ?? true
+    }
+
+    public var effectiveVolumeSwipeSpeed: VolumeSwipeSpeed {
+        volumeSwipeSpeed ?? .default
+    }
+
+    public var effectiveStemPressSpeed: StemPressSpeed {
+        stemPressSpeed ?? .default
+    }
+
+    public var effectiveStemPressHoldDuration: StemPressHoldDuration {
+        stemPressHoldDuration ?? .default
+    }
+
+    public var effectiveCallControlMapping: CallControlPressMapping {
+        callControlMapping ?? .defaultMapping
     }
 
     public init(
@@ -521,6 +746,15 @@ public struct AirPodsPro3State: Codable, Sendable, Equatable {
         caseChargingSoundsEnabled: Bool = true,
         caseToneVolume: Int = 75,
         cameraRemoteStemEnabled: Bool = true,
+        optimizedChargeLimitEnabled: Bool? = nil,
+        optimizedChargeLimitTempDisabledUntil: Date? = nil,
+        customEQ: CustomEQSettings? = nil,
+        chimeVolume: Int? = nil,
+        volumeSwipeEnabled: Bool? = nil,
+        volumeSwipeSpeed: VolumeSwipeSpeed? = nil,
+        stemPressSpeed: StemPressSpeed? = nil,
+        stemPressHoldDuration: StemPressHoldDuration? = nil,
+        callControlMapping: CallControlPressMapping? = nil,
         heartRateMonitoringEnabled: Bool = false,
         latestHeartRate: HeartRateSample? = nil,
         heartRateHistory: [HeartRateSample] = [],
@@ -576,6 +810,15 @@ public struct AirPodsPro3State: Codable, Sendable, Equatable {
         self.caseChargingSoundsEnabled = caseChargingSoundsEnabled
         self.caseToneVolume = caseToneVolume
         self.cameraRemoteStemEnabled = cameraRemoteStemEnabled
+        self.optimizedChargeLimitEnabled = optimizedChargeLimitEnabled
+        self.optimizedChargeLimitTempDisabledUntil = optimizedChargeLimitTempDisabledUntil
+        self.customEQ = customEQ
+        self.chimeVolume = chimeVolume
+        self.volumeSwipeEnabled = volumeSwipeEnabled
+        self.volumeSwipeSpeed = volumeSwipeSpeed
+        self.stemPressSpeed = stemPressSpeed
+        self.stemPressHoldDuration = stemPressHoldDuration
+        self.callControlMapping = callControlMapping
         self.heartRateMonitoringEnabled = heartRateMonitoringEnabled
         self.latestHeartRate = latestHeartRate
         self.heartRateHistory = heartRateHistory
@@ -863,5 +1106,135 @@ extension AirPodsPro3State {
         }
 
         return Array(items.prefix(4))
+    }
+}
+
+// MARK: - Velocity-Responsive Trackpad Slider Scratching Haptics (iOS 27-Style Tactile Scrubber)
+
+/// Velocity-gated haptic tick engine for macOS Force Touch trackpad sliders.
+///
+/// Keeps slow deliberate drags calm and sparse (`slowScratchStep`), ramps tick density up smoothly
+/// on medium-to-fast flicks down to `fastScratchStep` (bounded by `minScratchInterval`), and always
+/// fires a stronger `.majorDetent` impulse whenever crossing into an anchor stop (`0%`, `50%`, `100%`).
+public struct SliderScratchHapticEngine: Sendable {
+    public enum Event: Equatable, Sendable {
+        case none
+        case scratchTick
+        case majorDetent
+    }
+
+    public let slowScratchStep: Double
+    public let fastScratchStep: Double
+    public let slowVelocityThreshold: Double
+    public let fastVelocityThreshold: Double
+    public let minScratchInterval: TimeInterval
+    public let majorDetents: [Double]
+    public let detentTolerance: Double
+
+    private var isActive: Bool = false
+    private var lastSampleValue: Double = 0
+    private var lastSampleTime: TimeInterval = -.infinity
+    private var smoothedVelocity: Double = 0
+    private var lastTickValue: Double = 0
+    private var lastTickTime: TimeInterval = -.infinity
+    private var lastMajorDetent: Double? = nil
+
+    public init(
+        slowScratchStep: Double = 0.15,
+        fastScratchStep: Double = 0.018,
+        slowVelocityThreshold: Double = 0.35,
+        fastVelocityThreshold: Double = 2.20,
+        minScratchInterval: TimeInterval = 0.016,
+        majorDetents: [Double] = [0.0, 0.5, 1.0],
+        detentTolerance: Double = 0.004
+    ) {
+        self.slowScratchStep = max(0.005, slowScratchStep)
+        self.fastScratchStep = max(0.002, min(slowScratchStep, fastScratchStep))
+        self.slowVelocityThreshold = max(0.01, slowVelocityThreshold)
+        self.fastVelocityThreshold = max(self.slowVelocityThreshold + 0.05, fastVelocityThreshold)
+        self.minScratchInterval = max(0.0, minScratchInterval)
+        self.majorDetents = majorDetents
+        self.detentTolerance = max(0.0, detentTolerance)
+    }
+
+    /// Computes the active normalized travel step required before the next `.scratchTick` at `velocity`
+    /// (in normalized slider-widths per second). Slow drags require large travel (~15% per tick);
+    /// mid-to-very-fast flicks tighten down smoothly to ~1.8% per tick.
+    public func effectiveScratchStep(forVelocity velocity: Double) -> Double {
+        if velocity <= slowVelocityThreshold {
+            return slowScratchStep
+        }
+        if velocity >= fastVelocityThreshold {
+            return fastScratchStep
+        }
+        let t = (velocity - slowVelocityThreshold) / (fastVelocityThreshold - slowVelocityThreshold)
+        // Ease-out curve so mid-speed flicks open up crisply while slow drags stay quiet.
+        let eased = 1.0 - pow(1.0 - t, 1.65)
+        return slowScratchStep + (fastScratchStep - slowScratchStep) * eased
+    }
+
+    public mutating func update(
+        value rawValue: Double,
+        initialValue rawInitial: Double,
+        timestamp: TimeInterval
+    ) -> Event {
+        let value = max(0.0, min(1.0, rawValue))
+        let initial = max(0.0, min(1.0, rawInitial))
+        let detent = matchingDetent(for: value)
+
+        if !isActive {
+            isActive = true
+            lastSampleValue = value
+            lastSampleTime = timestamp
+            smoothedVelocity = 0
+            lastTickValue = value
+            lastMajorDetent = detent
+            let initialDetent = matchingDetent(for: initial)
+            if let detent, detent != initialDetent {
+                lastTickTime = timestamp
+                return .majorDetent
+            }
+            return .none
+        }
+
+        let dt = timestamp - lastSampleTime
+        if dt > 0.0005 {
+            let instantVelocity = abs(value - lastSampleValue) / dt
+            // Fast attack on flicks, gentle decay so brief pauses calm back down cleanly.
+            let alpha = instantVelocity > smoothedVelocity ? 0.55 : 0.30
+            smoothedVelocity = smoothedVelocity * (1.0 - alpha) + instantVelocity * alpha
+            lastSampleValue = value
+            lastSampleTime = timestamp
+        }
+
+        if detent != lastMajorDetent {
+            lastMajorDetent = detent
+            if detent != nil {
+                lastTickValue = value
+                lastTickTime = timestamp
+                return .majorDetent
+            }
+        }
+
+        let requiredStep = effectiveScratchStep(forVelocity: smoothedVelocity)
+        if abs(value - lastTickValue) >= requiredStep {
+            if timestamp - lastTickTime >= minScratchInterval {
+                lastTickValue = value
+                lastTickTime = timestamp
+                return .scratchTick
+            }
+        }
+
+        return .none
+    }
+
+    public mutating func end() {
+        isActive = false
+        smoothedVelocity = 0
+        lastMajorDetent = nil
+    }
+
+    private func matchingDetent(for value: Double) -> Double? {
+        majorDetents.first { abs(value - $0) <= detentTolerance }
     }
 }

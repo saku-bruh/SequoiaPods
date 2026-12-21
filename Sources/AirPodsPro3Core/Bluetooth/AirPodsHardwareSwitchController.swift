@@ -756,7 +756,9 @@ public final class AirPodsHardwareSwitchController {
             let opcodeLo = sliceBytes[4]
             let opcodeHi = sliceBytes[5]
             if opcodeLo == 0x17 && opcodeHi == 0x00 {
-                if AACPPacketParser.parseRTBuddyServiceAck(from: sliceBytes) == nil {
+                if AACPPacketParser.parseRTBuddyServiceAck(from: sliceBytes) == nil
+                    && AACPPacketParser.parseRTBuddyServiceError(from: sliceBytes) == nil
+                    && AACPPacketParser.parseHeartRateStatus(from: sliceBytes) == nil {
                     continue
                 }
             }

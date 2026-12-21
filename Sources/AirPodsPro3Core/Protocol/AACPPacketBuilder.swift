@@ -19,6 +19,7 @@ public enum AACPOpcode: UInt16, Sendable {
     case headphoneAccommodationEQ  = 0x0053
     case sleepDetectionEvent       = 0x0057
     case highQualityDoAPMicStream  = 0x0058
+    case dynamicEndOfChargeMessage = 0x0059
     case personalTranslation       = 0x0060
     case customEQ                  = 0x0063
 }
@@ -163,12 +164,101 @@ public struct AACPPacketBuilder: Sendable {
         return controlCommand(.inCaseToneVolume, d0: clamped)
     }
 
+    /// Sets AirPods Tone / Chime Volume (`AACP 0x09` control cmd `0x1F`, `CHIME_VOLUME`).
+    /// Verified against LibrePods (`AccessibilitySettingsScreen.kt`): `d0 = volume (0...100)`, `d1 = 0x50`.
+    public static func setChimeVolume(_ volume: Int) -> Data {
+        let clamped = UInt8(max(0, min(100, volume)))
+        return controlCommand(.chimeVolume, d0: clamped, d1: 0x50)
+    }
+
+    /// Enables or disables Volume Control Swipe on the AirPods stem (`AACP 0x09` cmd `0x25`).
+    public static func setVolumeSwipeEnabled(_ enabled: Bool) -> Data {
+        controlCommand(.volumeSwipeConfig, d0: enabled ? 0x01 : 0x02)
+    }
+
+    /// Sets Volume Swipe Speed (`AACP 0x09` cmd `0x23`: `0x00` Default, `0x01` Longer, `0x02` Longest).
+    public static func setVolumeSwipeSpeed(_ speed: VolumeSwipeSpeed) -> Data {
+        controlCommand(.volumeSwipeLength, d0: speed.rawValue)
+    }
+
+    /// Sets Stem Press Speed (`AACP 0x09` cmd `0x17`: `0x00` Default, `0x01` Slower, `0x02` Slowest).
+    public static func setStemPressSpeed(_ speed: StemPressSpeed) -> Data {
+        controlCommand(.stemClickSpeed, d0: speed.rawValue)
+    }
+
+    /// Sets Stem Press & Hold Duration (`AACP 0x09` cmd `0x18`: `0x00` Default, `0x01` Shorter, `0x02` Shortest).
+    public static func setStemPressHoldDuration(_ duration: StemPressHoldDuration) -> Data {
+        controlCommand(.stemPressAndHoldDuration, d0: duration.rawValue)
+    }
+
+    /// Sets Call Controls stem press mapping (`AACP 0x09` cmd `0x24` `CALL_MANAGEMENT_CONFIG`).
+    /// Verified against LibrePods (`AppNavGraph.kt`): `[0x00, 0x03]` = Mute 1× / End 2×, `[0x00, 0x02]` = End 1× / Mute 2×.
+    public static func setCallControlMapping(_ mapping: CallControlPressMapping) -> Data {
+        controlCommand(.callManagementConfig, d0: 0x00, d1: mapping.wireSecondByte)
+    }
+
+    // MARK: - Graphical EQ / Custom EQ (Opcode 0x63)
+
+    /// Encodes the 13-byte AACP `0x63` (`CUSTOM_EQ`) Graphical EQ frame verified against LibrePods (`CustomEq.kt`):
+    /// `04 00 04 00 63 00 05 00 01 <state> <low> <mid> <high>`
+    /// where `state`: `0x01` = Off/Flat, `0x02` = Custom Enabled; `low`/`mid`/`high` in `0...100` (`50` = neutral).
+    public static func setCustomEQ(_ settings: CustomEQSettings) -> Data {
+        let low = UInt8(max(0, min(100, settings.low)))
+        let mid = UInt8(max(0, min(100, settings.mid)))
+        let high = UInt8(max(0, min(100, settings.high)))
+        return Data([
+            0x04, 0x00, 0x04, 0x00,
+            0x63, 0x00,
+            0x05, 0x00,
+            0x01,
+            settings.wireStateByte,
+            low,
+            mid,
+            high
+        ])
+    }
+
     public static func setRawStemGestures(enabled: Bool) -> Data {
         controlCommand(.rawGesturesConfig, d0: enabled ? 0x01 : 0x00)
     }
 
     public static func setHeartRateControlState(enabled: Bool) -> Data {
         controlCommand(.hrmState, d0: enabled ? 0x01 : 0x02)
+    }
+
+    /// Toggles AirPods Pro 3 Optimized Charge Limit (80% DEOC, AACP `0x09` control cmd `0x3B`):
+    /// `0x01` = Enabled, `0x02` = Disabled (verified against macOS 27.0.1 `bluetoothd`).
+    public static func setOptimizedChargeLimit(enabled: Bool) -> Data {
+        controlCommand(.dynamicEndOfCharge, d0: enabled ? 0x01 : 0x02)
+    }
+
+    /// Temporarily disables Optimized Charge Limit (80% DEOC) across `[startDate, endDate]`
+    /// via AACP Opcode `0x0059` (`sendDynamicEndOfChargeMessage`):
+    /// `04 00 04 00 59 00 11 00 01 <startEpochUInt64LE> <endEpochUInt64LE>`
+    /// (verified byte-for-byte against macOS 27.0.1 `audioaccessoryd` + `bluetoothd`).
+    public static func setOptimizedChargeLimitTempDisable(from startDate: Date, until endDate: Date) -> Data {
+        let startSec = UInt64(max(0, startDate.timeIntervalSince1970)).littleEndian
+        let endSec = UInt64(max(0, endDate.timeIntervalSince1970)).littleEndian
+        var bytes: [UInt8] = [
+            0x04, 0x00, 0x04, 0x00,
+            0x59, 0x00,
+            0x11, 0x00, // 17-byte payload
+            0x01        // subtype: temp-disable interval
+        ]
+        withUnsafeBytes(of: startSec) { bytes.append(contentsOf: $0) }
+        withUnsafeBytes(of: endSec) { bytes.append(contentsOf: $0) }
+        return Data(bytes)
+    }
+
+    /// Computes tomorrow at 6:00 AM in `calendar` (matching Apple `audioaccessoryd`'s
+    /// `[NSDate tomorrowAtHour:6]` for "Turn Off Until Tomorrow" / "Charge to Full Now").
+    public static func tomorrowAt6AM(from now: Date = Date(), calendar: Calendar = .current) -> Date {
+        let startOfToday = calendar.startOfDay(for: now)
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: startOfToday),
+           let tomorrow6AM = calendar.date(byAdding: .hour, value: 6, to: tomorrow) {
+            return tomorrow6AM
+        }
+        return now.addingTimeInterval(24 * 3600)
     }
 
     // MARK: - Device Rename (Opcode 0x1A)
@@ -239,6 +329,43 @@ public struct AACPPacketBuilder: Sendable {
         writeFloatLE(config.ambientNoiseReduction, at: 88)
         buffer[92] = config.conversationBoostEnabled ? 0x01 : 0x00
 
+        return Data(buffer)
+    }
+
+    /// Encodes LibrePods' 140-byte AACP `0x53` (`HEADPHONE_ACCOMMODATION`) Phone/Media 8-band Float32 EQ packet:
+    /// `04 00 04 00 53 00 84 00 02 02 <phone> <media> [4 × 8 Float32 LE]`
+    /// Note: LibrePods' `AccessibilitySettingsScreen.kt` notes `0x53` media EQ does not visibly alter
+    /// playback on standard firmware without Headphone Accommodations/Audiogram; prefer `setCustomEQ(_:)` (`0x63`).
+    public static func buildPhoneMediaEQPacket(
+        bands: [Float],
+        phoneEnabled: Bool,
+        mediaEnabled: Bool
+    ) -> Data {
+        var buffer = [UInt8](repeating: 0, count: 140)
+        buffer[0] = 0x04
+        buffer[1] = 0x00
+        buffer[2] = 0x04
+        buffer[3] = 0x00
+        buffer[4] = 0x53
+        buffer[5] = 0x00
+        buffer[6] = 0x84
+        buffer[7] = 0x00
+        buffer[8] = 0x02
+        buffer[9] = 0x02
+        buffer[10] = phoneEnabled ? 0x01 : 0x02
+        buffer[11] = mediaEnabled ? 0x01 : 0x02
+
+        for block in 0..<4 {
+            for i in 0..<8 {
+                let sample = i < bands.count ? bands[i] : 0
+                let offset = 12 + (block * 8 + i) * 4
+                let bits = sample.bitPattern.littleEndian
+                buffer[offset]     = UInt8(bits & 0xFF)
+                buffer[offset + 1] = UInt8((bits >> 8) & 0xFF)
+                buffer[offset + 2] = UInt8((bits >> 16) & 0xFF)
+                buffer[offset + 3] = UInt8((bits >> 24) & 0xFF)
+            }
+        }
         return Data(buffer)
     }
 

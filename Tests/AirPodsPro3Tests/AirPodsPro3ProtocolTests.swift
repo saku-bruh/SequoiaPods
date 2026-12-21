@@ -439,6 +439,297 @@ struct AirPodsPro3ProtocolRunner {
         ]
         check(StereoHFPBluetoothHID.connectedDeviceNames(from: hidRecords) == ["Magic Keyboard", "Magic Trackpad"], "Must deduplicate Bluetooth HID keyboards/trackpads and ignore USB devices")
 
-        print("ALL \(passed) SEQUOIAPODS TELEMETRY, IN-EAR, OPTIMIZED CHARGING & ACCENT COLOR CHECKS PASSED.")
+        // 23. Test Optimized Charge Limit (80% DEOC: AACP 0x3B, Temp Disable 0x59, Battery Status 0x05/0x06, & bluetoothd Log Sync)
+        let deocOn  = [UInt8](AACPPacketBuilder.setOptimizedChargeLimit(enabled: true))
+        let deocOff = [UInt8](AACPPacketBuilder.setOptimizedChargeLimit(enabled: false))
+        check(deocOn  == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x3B, 0x01, 0x00, 0x00, 0x00], "Optimized Charge Limit ON must encode AACP 0x3B = 0x01")
+        check(deocOff == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x3B, 0x02, 0x00, 0x00, 0x00], "Optimized Charge Limit OFF must encode AACP 0x3B = 0x02")
+        if case .controlCommandUpdate(let cmd, let vals)? = AACPPacketParser.parse(Data(deocOn)) {
+            check(cmd == .dynamicEndOfCharge && vals.first == 0x01, "0x3B ON frame must parse back as .dynamicEndOfCharge = 0x01")
+        } else {
+            check(false, "Failed to parse 0x3B ON frame")
+        }
+        if case .controlCommandUpdate(let cmd, let vals)? = AACPPacketParser.parse(Data(deocOff)) {
+            check(cmd == .dynamicEndOfCharge && vals.first == 0x02, "0x3B OFF frame must parse back as .dynamicEndOfCharge = 0x02")
+        } else {
+            check(false, "Failed to parse 0x3B OFF frame")
+        }
+
+        // Verify AACP 0x0059 DEOC Temp Disable Interval (25 bytes: header + 59 00 + 11 00 + 01 + startUInt64LE + endUInt64LE)
+        let startDate = Date(timeIntervalSince1970: 1_797_800_000)
+        let endDate   = Date(timeIntervalSince1970: 1_797_836_400)
+        let deocTempDisable = [UInt8](AACPPacketBuilder.setOptimizedChargeLimitTempDisable(from: startDate, until: endDate))
+        check(deocTempDisable.count == 25, "AACP 0x0059 DEOC temp-disable packet must be exactly 25 bytes")
+        check(Array(deocTempDisable[0..<9]) == [0x04, 0x00, 0x04, 0x00, 0x59, 0x00, 0x11, 0x00, 0x01], "AACP 0x0059 header/length/subtype must match macOS 27.0.1 audioaccessoryd")
+        let decodedStart: UInt64 = deocTempDisable[9..<17].enumerated().reduce(0) { $0 | (UInt64($1.element) << ($1.offset * 8)) }
+        let decodedEnd: UInt64   = deocTempDisable[17..<25].enumerated().reduce(0) { $0 | (UInt64($1.element) << ($1.offset * 8)) }
+        check(decodedStart == 1_797_800_000 && decodedEnd == 1_797_836_400, "AACP 0x0059 start/end epoch UInt64LE timestamps must round-trip exactly")
+
+        // Verify tomorrowAt6AM helper
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let sampleNow = utcCal.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 23, minute: 30))!
+        let tom6 = AACPPacketBuilder.tomorrowAt6AM(from: sampleNow, calendar: utcCal)
+        let tomComps = utcCal.dateComponents([.year, .month, .day, .hour, .minute], from: tom6)
+        check(tomComps.year == 2026 && tomComps.month == 12 && tomComps.day == 21 && tomComps.hour == 6 && tomComps.minute == 0, "tomorrowAt6AM must compute next calendar day at 06:00")
+
+        // Verify AACP 0x0004 Battery Notification status 0x05 (DEOC) and 0x06 (OBC)
+        let deocBatteryFrame = Data([
+            0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03,
+            0x04, 0x01, 0x50, 0x05, 0x01, // Left: 80% DEOC (0x05)
+            0x02, 0x01, 0x50, 0x06, 0x01, // Right: 80% OBC (0x06)
+            0x08, 0x01, 0x50, 0x05, 0x01  // Case: 80% DEOC (0x05)
+        ])
+        if case .batteryUpdate(let readings)? = AACPPacketParser.parse(deocBatteryFrame) {
+            check(readings.count == 3, "Expected 3 battery component readings")
+            check(readings[0].status == .deocCharging && readings[0].status.isOptimizedHold, "Status 0x05 must parse as .deocCharging (isOptimizedHold=true)")
+            check(readings[1].status == .obcCharging && readings[1].status.isOptimizedHold, "Status 0x06 must parse as .obcCharging (isOptimizedHold=true)")
+            check(readings[2].component == .chargingCase && readings[2].status == .deocCharging, "Case status 0x05 must parse as .deocCharging")
+        } else {
+            check(false, "Failed to parse AACP 0x0004 battery frame with DEOC/OBC status")
+        }
+
+        // Verify passive bluetoothd `Server.AACP` `control cmd 0x3B` log parser
+        let deocLogs = """
+        2026-12-20 22:38:35.693 Df bluetoothd[392:2397e2] [com.apple.bluetooth:Server.AACP] Received unknown (control cmd 0x3B) as 0x00000001 from device F8:1E:49:B0:31:96
+        2026-12-20 22:39:01.100 Df bluetoothd[392:2397e2] [com.apple.bluetooth:Server.AACP] Received unknown (control cmd 0x3B) as 0x00000002 from device F8:1E:49:B0:31:96
+        2026-12-20 22:39:02.000 Df bluetoothd[392:2397e2] [com.apple.bluetooth:Server.AACP] Received unknown (control cmd 0x3B) as 0x00000000 from device F8:1E:49:B0:31:96
+        """
+        let parsedDEOC = AirPodsPro3BluetoothManager.parseAPP3DEOCSettingUpdates(fromLogChunk: deocLogs)
+        check(parsedDEOC.count == 2, "Must parse valid 0x01 and 0x02 DEOC log lines and ignore 0x00")
+        check(parsedDEOC[0].macAddress == "F8:1E:49:B0:31:96" && parsedDEOC[0].isEnabled == true, "0x00000001 must decode isEnabled=true")
+        check(parsedDEOC[1].macAddress == "F8:1E:49:B0:31:96" && parsedDEOC[1].isEnabled == false, "0x00000002 must decode isEnabled=false")
+
+        // Verify AirPodsPro3State Codable backwards compatibility for optimizedChargeLimitEnabled
+        var oclState = AirPodsPro3State()
+        check(oclState.effectiveOptimizedChargeLimitEnabled == true, "Default effectiveOptimizedChargeLimitEnabled must be true (matching AirPods Pro 3 firmware)")
+        oclState.optimizedChargeLimitEnabled = false
+        let oclEncoded = try! JSONEncoder().encode(oclState)
+        let oclDecoded = try! JSONDecoder().decode(AirPodsPro3State.self, from: oclEncoded)
+        check(oclDecoded.effectiveOptimizedChargeLimitEnabled == false, "Explicit false optimizedChargeLimitEnabled must survive Codable round-trip")
+
+        // 24. Test Stereo Call Audio 24 kHz / 48 kHz Badge Labels & ANC Listening Mode Rename
+        check(StereoHFPModeState.off.badgeText == "24 kHz", "Stereo Call Audio off state must display '24 kHz'")
+        check(StereoHFPModeState.activeHighStereo.badgeText == "48 kHz", "Stereo Call Audio active state must display '48 kHz'")
+        check(ListeningMode.anc.title == "ANC" && ListeningMode.anc.shortTitle == "ANC", "ANC listening mode label must be 'ANC'")
+        let arkBlockedStatus = SpatialAudioStatus(
+            isSupported: true, isAvailable: true, isMultichannel: true,
+            isHeadTrackingAvailable: false, isHeadTrackingDisabledByAccessibility: false,
+            headTrackingBlockedByAppName: "SoundSource", mode: .fixed, channelCount: 12, formatLabel: "Dolby Atmos"
+        )
+        check(arkBlockedStatus.headTrackingBlockedByAppName == "SoundSource", "ARK blocker app name must be preserved on SpatialAudioStatus")
+
+        // Verify ARK virtual-device blocker parser (detects direct AirPods monitor AND default-output capture)
+        let loopbackWithMonitor: [String: Any] = [
+            "com.rogueamoeba.Loopback::TEST-1": [
+                "name": "Loopback Audio",
+                "players": [
+                    ["dref": "{\"i\":false,\"uid\":\"F8-1E-49-B0-31-96:output\"}"]
+                ],
+                "sources": []
+            ]
+        ]
+        check(
+            SpatialAudioController.detectBlockingARKVirtualDeviceName(
+                virtualDevices: loopbackWithMonitor,
+                airPodsOutputUID: "F8-1E-49-B0-31-96:output",
+                isAirPodsDefaultOutput: false
+            ) == "Loopback Audio",
+            "ARK virtual device with direct AirPods output monitor must be detected even when AirPods are not default output"
+        )
+        let loopbackWithDefaultOutCapture: [String: Any] = [
+            "com.rogueamoeba.Loopback::TEST-2": [
+                "name": "Loopback Audio",
+                "players": [],
+                "sources": [
+                    ["dref": "{\"i\":false,\"od\":true}"]
+                ]
+            ]
+        ]
+        check(
+            SpatialAudioController.detectBlockingARKVirtualDeviceName(
+                virtualDevices: loopbackWithDefaultOutCapture,
+                airPodsOutputUID: "F8-1E-49-B0-31-96:output",
+                isAirPodsDefaultOutput: true
+            ) == "Loopback Audio",
+            "ARK virtual device capturing Default Output (od:true) must be detected when AirPods are default output"
+        )
+        check(
+            SpatialAudioController.detectBlockingARKVirtualDeviceName(
+                virtualDevices: loopbackWithDefaultOutCapture,
+                airPodsOutputUID: "F8-1E-49-B0-31-96:output",
+                isAirPodsDefaultOutput: false
+            ) == nil,
+            "ARK virtual device capturing Default Output (od:true) must NOT flag AirPods when another device is default output"
+        )
+        let loopbackUnrelated: [String: Any] = [
+            "com.rogueamoeba.Loopback::TEST-3": [
+                "name": "Loopback Speakers",
+                "players": [
+                    ["dref": "{\"i\":false,\"uid\":\"BuiltInSpeakerDevice\"}"]
+                ],
+                "sources": []
+            ]
+        ]
+        check(
+            SpatialAudioController.detectBlockingARKVirtualDeviceName(
+                virtualDevices: loopbackUnrelated,
+                airPodsOutputUID: "F8-1E-49-B0-31-96:output",
+                isAirPodsDefaultOutput: true
+            ) == nil,
+            "ARK virtual device targeting unrelated speaker device must return nil"
+        )
+
+        // Verify Dolby logo gating (`isDolbyFormat` must be true ONLY on active Dolby tracks)
+        let dolbyAtmosStatus = SpatialAudioStatus(
+            isSupported: true, isAvailable: true, isMultichannel: true,
+            isHeadTrackingAvailable: true, mode: .headTracked, channelCount: 12, formatLabel: "Dolby Atmos"
+        )
+        let dolbyAudioStatus = SpatialAudioStatus(
+            isSupported: true, isAvailable: true, isMultichannel: true,
+            isHeadTrackingAvailable: true, mode: .fixed, channelCount: 6, formatLabel: "Dolby Audio"
+        )
+        let stereoSpatialStatus = SpatialAudioStatus(
+            isSupported: true, isAvailable: true, isMultichannel: false,
+            isHeadTrackingAvailable: true, mode: .fixed, channelCount: 2, formatLabel: "Stereo"
+        )
+        let multichannelSpatialStatus = SpatialAudioStatus(
+            isSupported: true, isAvailable: true, isMultichannel: true,
+            isHeadTrackingAvailable: true, mode: .fixed, channelCount: 6, formatLabel: "Multichannel"
+        )
+        let notPlayingDolbyLabel = SpatialAudioStatus(
+            isSupported: true, isAvailable: false, isMultichannel: false,
+            isHeadTrackingAvailable: false, mode: .off, channelCount: 0, formatLabel: "Dolby Atmos"
+        )
+        let dolbyAtmosOffStatus = SpatialAudioStatus(
+            isSupported: true, isAvailable: true, isMultichannel: true,
+            isHeadTrackingAvailable: true, mode: .off, channelCount: 12, formatLabel: "Dolby Atmos"
+        )
+        check(dolbyAtmosStatus.isDolbyFormat == true && dolbyAtmosStatus.isDolbyActive == true, "Active Dolby Atmos track must show Dolby logo")
+        check(dolbyAtmosStatus.statusSubtitle == "Dolby Atmos", "Active Dolby Atmos subtitle must be 'Dolby Atmos'")
+        check(dolbyAtmosOffStatus.isDolbyFormat == true && dolbyAtmosOffStatus.isDolbyActive == false, "Dolby Atmos when Spatial Audio is Off must NOT show active Dolby logo")
+        check(dolbyAtmosOffStatus.statusSubtitle == "Dolby Atmos Available", "Dolby Atmos when Spatial Audio is Off must say 'Dolby Atmos Available'")
+        check(dolbyAudioStatus.isDolbyFormat == true && dolbyAudioStatus.isDolbyActive == true, "Active Dolby Audio track must show Dolby logo")
+        check(stereoSpatialStatus.isDolbyFormat == false, "Stereo track must NOT show Dolby logo")
+        check(multichannelSpatialStatus.isDolbyFormat == false, "Non-Dolby Multichannel track must NOT show Dolby logo")
+        check(notPlayingDolbyLabel.isDolbyFormat == false, "Not Playing state must NOT show Dolby logo")
+
+        // 25. Test Velocity-Gated Slider Scratching Haptic Engine (calm on slow drags, rapid on mid-to-fast flicks)
+        var scratch = SliderScratchHapticEngine(
+            slowScratchStep: 0.15,
+            fastScratchStep: 0.018,
+            slowVelocityThreshold: 0.35,
+            fastVelocityThreshold: 2.20,
+            minScratchInterval: 0.016,
+            majorDetents: [0.0, 0.5, 1.0],
+            detentTolerance: 0.004
+        )
+        // Initial grab on thumb where it already sits must not buzz
+        check(scratch.update(value: 0.10, initialValue: 0.10, timestamp: 1.000) == .none, "Grabbing thumb in place must not emit haptic")
+        // Slow deliberate drag (+0.08 over 0.5s -> v=0.16 widths/sec) must stay silent (< 0.15 slowScratchStep)
+        check(scratch.update(value: 0.14, initialValue: 0.10, timestamp: 1.250) == .none, "Slow drag +4% must not chatter")
+        check(scratch.update(value: 0.18, initialValue: 0.10, timestamp: 1.500) == .none, "Slow drag +8% must still stay quiet")
+        // Slow drag finally crossing 0.15 emits one gentle tick
+        check(scratch.update(value: 0.255, initialValue: 0.10, timestamp: 2.000) == .scratchTick, "Slow drag crossing slowScratchStep (15%) emits one calm .scratchTick")
+        // Fast flick (+0.06 in 0.020s -> v=3.0 widths/sec) immediately tightens step and fires rapid ticks
+        check(scratch.update(value: 0.315, initialValue: 0.10, timestamp: 2.020) == .scratchTick, "Fast flick must immediately fire .scratchTick")
+        check(scratch.update(value: 0.345, initialValue: 0.10, timestamp: 2.030) == .none, "Tick inside 16ms actuator cooldown must wait")
+        check(scratch.update(value: 0.375, initialValue: 0.10, timestamp: 2.040) == .scratchTick, "Fast flick after 16ms cooldown must emit rapid .scratchTick")
+        // Crossing into center detent (0.50) fires .majorDetent even inside cooldown
+        check(scratch.update(value: 0.500, initialValue: 0.10, timestamp: 2.045) == .majorDetent, "Hitting center detent must immediately emit .majorDetent")
+        // Staying on center detent must not double-buzz
+        check(scratch.update(value: 0.500, initialValue: 0.10, timestamp: 2.150) == .none, "Resting on center detent must not re-fire")
+        // Hitting right edge (1.0) fires .majorDetent
+        check(scratch.update(value: 1.000, initialValue: 0.10, timestamp: 2.300) == .majorDetent, "Hitting right edge must emit .majorDetent")
+        scratch.end()
+        // Clicking directly onto left edge from 0.5 fires .majorDetent once
+        check(scratch.update(value: 0.0, initialValue: 0.5, timestamp: 3.000) == .majorDetent, "Clicking directly onto new edge detent must emit .majorDetent")
+
+        // 26. Test LibrePods Graphical EQ (AACP 0x63) & Phone/Media EQ (AACP 0x53)
+        let customEQ = CustomEQSettings(isEnabled: true, low: 78, mid: 50, high: 62)
+        check(customEQ.wireStateByte == 0x02, "Enabled CustomEQ wire state byte must be 0x02")
+        check(!customEQ.isFlat, "Boosted CustomEQ must not report isFlat")
+        let eqPacket = AACPPacketBuilder.setCustomEQ(customEQ)
+        check(
+            [UInt8](eqPacket) == [0x04, 0x00, 0x04, 0x00, 0x63, 0x00, 0x05, 0x00, 0x01, 0x02, 78, 50, 62],
+            "AACP 0x63 Custom EQ packet bytes must match LibrePods wire layout"
+        )
+        check(
+            AACPPacketParser.parse(eqPacket) == .customEQUpdate(customEQ),
+            "AACPPacketParser must round-trip 0x63 Custom EQ packet"
+        )
+        let flatOffEQ = CustomEQSettings(isEnabled: false, low: -10, mid: 50, high: 150)
+        check(flatOffEQ.low == 0 && flatOffEQ.high == 100 && flatOffEQ.wireStateByte == 0x01, "CustomEQ must clamp bands to 0...100 and encode disabled state as 0x01")
+        check(CustomEQSettings(isEnabled: true, low: 50, mid: 50, high: 50).matchingPreset == .flat, "Neutral 50/50/50 CustomEQ must match .flat preset")
+        check(CustomEQSettings().applying(.bassBoost, enabled: true).matchingPreset == .bassBoost, "Applying .bassBoost preset must match .bassBoost")
+
+        let phoneMediaBands: [Float] = [2.0, 1.5, 0.0, -1.0, 0.5, 1.0, 2.5, 3.0]
+        let eq53Packet = AACPPacketBuilder.buildPhoneMediaEQPacket(bands: phoneMediaBands, phoneEnabled: true, mediaEnabled: false)
+        check(eq53Packet.count == 140 && eq53Packet[6] == 0x84 && eq53Packet[10] == 0x01 && eq53Packet[11] == 0x02, "AACP 0x53 phone/media EQ packet header must be 140 bytes with 0x84/phone/media flags")
+        if case let .headphoneAccommodationEQ(parsedBands, parsedPhone, parsedMedia) = AACPPacketParser.parse(eq53Packet) {
+            check(parsedBands == phoneMediaBands && parsedPhone == true && parsedMedia == false, "AACPPacketParser must round-trip 0x53 8-band float EQ")
+        } else {
+            check(false, "AACPPacketParser failed to parse 0x53 phone/media EQ packet")
+        }
+
+        // 27. Test LibrePods Additional AACP Control Commands (0x1F, 0x25, 0x23, 0x17, 0x18, 0x24)
+        let chimePkt = AACPPacketBuilder.setChimeVolume(85)
+        check([UInt8](chimePkt) == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x1F, 85, 0x50, 0x00, 0x00], "Chime Volume (0x1F) must include d1=0x50 matching LibrePods")
+        let swipeOnPkt = AACPPacketBuilder.setVolumeSwipeEnabled(true)
+        check([UInt8](swipeOnPkt) == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x25, 0x01, 0x00, 0x00, 0x00], "Volume Swipe (0x25) ON must encode d0=0x01")
+        let swipeSpeedPkt = AACPPacketBuilder.setVolumeSwipeSpeed(.longest)
+        check([UInt8](swipeSpeedPkt) == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x23, 0x02, 0x00, 0x00, 0x00], "Volume Swipe Speed (0x23) Longest must encode d0=0x02")
+        let pressSpeedPkt = AACPPacketBuilder.setStemPressSpeed(.slower)
+        check([UInt8](pressSpeedPkt) == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x17, 0x01, 0x00, 0x00, 0x00], "Stem Press Speed (0x17) Slower must encode d0=0x01")
+        let holdDurPkt = AACPPacketBuilder.setStemPressHoldDuration(.shortest)
+        check([UInt8](holdDurPkt) == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x18, 0x02, 0x00, 0x00, 0x00], "Press & Hold Duration (0x18) Shortest must encode d0=0x02")
+        let callCtrlPkt = AACPPacketBuilder.setCallControlMapping(.flipped)
+        check([UInt8](callCtrlPkt) == [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x24, 0x00, 0x02, 0x00, 0x00], "Call Controls (0x24) flipped must encode d0=0x00, d1=0x02")
+
+        // 28. Test Game Mode Low Latency Models & Coexistence States
+        let llSnapA2DP = LowLatencyHardwareSnapshot(
+            outputDeviceID: 115, outputUID: "F8-1E-49-B0-31-96:output",
+            isSupported: true, isGameModeActive: true, hasLolaProperty: true, isLolaSettable: true,
+            currentProfileRaw: StereoHFPAudioProfile.a2dp.rawValue,
+            nominalSampleRate: 48_000, outputLatencyFrames: 7680, dynamicJitterMs: 30, isOutputRunning: true
+        )
+        check(llSnapA2DP.isInA2DP && !llSnapA2DP.isInSCO, "A2DP snapshot must identify tacl profile")
+        check(abs((llSnapA2DP.halLatencyMs ?? 0) - 160.0) < 0.01, "7680 frames @ 48 kHz must equal 160.0 ms HAL latency")
+
+        let llSnapSCO = LowLatencyHardwareSnapshot(
+            outputDeviceID: 115, outputUID: "F8-1E-49-B0-31-96:output",
+            isSupported: true, isGameModeActive: true, hasLolaProperty: false, isLolaSettable: false,
+            currentProfileRaw: StereoHFPAudioProfile.sco.rawValue,
+            nominalSampleRate: 48_000, outputLatencyFrames: 240, dynamicJitterMs: nil, isOutputRunning: false
+        )
+        check(llSnapSCO.isInSCO && !llSnapSCO.isInA2DP, "SCO snapshot must identify tsco profile")
+        check(abs((llSnapSCO.halLatencyMs ?? 0) - 5.0) < 0.01, "240 frames @ 48 kHz must equal 5.0 ms HAL latency")
+
+        let aosState = LowLatencyGameModeState.activeA2DPLowLatency(jitterMs: 30, halLatencyMs: 160.0)
+        check(aosState.isActive && aosState.badgeText == "30 ms AoS", "30 ms AoS state must format as '30 ms AoS'")
+        let pausedState = LowLatencyGameModeState.pausedByStereoHFP
+        check(!pausedState.isActive && pausedState.badgeText == "Paused", "Paused Stereo HFP state must format as 'Paused'")
+
+        // 29. Test FW 9B47 RTBuddy Compact ACKs, Service Errors, Heart Rate Status & STOP_HR Report ID
+        let compactStopHeadAck = Data([
+            0x04, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x00, 0x10, 0x00, 0x09, 0x00,
+            0x08, 0xD4, 0x0B, 0x10, 0x03, 0x4A, 0x02, 0x08, 0x0E
+        ])
+        check(AACPPacketParser.parse(compactStopHeadAck) == .rtBuddyServiceAck(serviceID: 0x0E), "Compact FW 9B47 4a 02 08 0e must parse as rtBuddyServiceAck(0x0E)")
+
+        let hrRejectErr = Data([
+            0x04, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x00, 0x10, 0x00, 0x0F, 0x00,
+            0x08, 0xD6, 0x0B, 0x10, 0x03, 0x4A, 0x08, 0x08, 0x13, 0x10, 0xC2, 0x85, 0x80, 0x80, 0x0E
+        ])
+        check(AACPPacketParser.parse(hrRejectErr) == .rtBuddyServiceError(serviceID: 0x13, statusCode: 0xE000_02C2), "RTBuddy 0xE00002C2 error must parse as rtBuddyServiceError(0x13, 0xE00002C2)")
+
+        let hrStatusPkt = Data([
+            0x04, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x00, 0x10, 0x00, 0x0D, 0x00,
+            0x08, 0xD5, 0x0B, 0x10, 0x03, 0x3A, 0x06, 0x08, 0x13, 0x1A, 0x02, 0x02, 0x01
+        ])
+        check(AACPPacketParser.parse(hrStatusPkt) == .heartRateStatus(code: 0x01), "RTBuddy 3a 06 08 13 1a 02 02 01 must parse as heartRateStatus(1)")
+        check(RTBuddyHeartRateMachine.stopHRStreamPayload[23] == 0x01, "stopHRStreamPayload must use Report ID 0x01 so FW 9B47 returns 4a 02 08 13 ACK")
+
+        print("ALL \(passed) SEQUOIAPODS TELEMETRY, IN-EAR, OPTIMIZED CHARGING, HAPTICS, EQ, LOW LATENCY, HRM & ACCENT COLOR CHECKS PASSED.")
     }
 }
