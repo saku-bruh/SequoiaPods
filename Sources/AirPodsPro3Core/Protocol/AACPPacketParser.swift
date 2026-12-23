@@ -68,6 +68,9 @@ public struct AACPPacketParser: Sendable {
     /// Canonical 6-byte Protobuf envelope marker for RTBuddy Heart Rate Service (0x13)
     public static let heartRateMarker: [UInt8] = [0x3A, 0x16, 0x08, 0x13, 0x1A, 0x12]
     public static let heartRateReportLength = 18
+    private static let validHeartRateTails: [[UInt8]] = [
+        [16,0,0], [16,0,128], [32,0,0], [32,128,0], [32,2,128], [32,130,128]
+    ]
 
     /// Observed Handshake ACK prefix (`01 00 04 00 00 00 01 00 03`)
     public static let handshakeAckPrefix: [UInt8] = [0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x03]
@@ -270,12 +273,14 @@ public struct AACPPacketParser: Sendable {
         guard bytes.count >= heartRateMarker.count + heartRateReportLength else { return nil }
 
         for idx in 0...(bytes.count - heartRateMarker.count - heartRateReportLength) {
-            if Array(bytes[idx..<(idx + heartRateMarker.count)]) == heartRateMarker {
+            if bytes[idx] == 0x3A, bytes[idx+1] == 0x16, bytes[idx+2] == 8,
+               [19,20,84].contains(bytes[idx+3]), bytes[idx+4] == 0x1A, bytes[idx+5] == 18 {
                 let reportStart = idx + heartRateMarker.count
                 let report = Array(bytes[reportStart..<(reportStart + heartRateReportLength)])
-                guard report[0] == 0x01 else { return nil }
+                let tail = Array(report.suffix(3))
+                guard report[0] == 1, report[2] >= 128, validHeartRateTails.contains(tail) else { continue }
                 let bpm = Int(report[1])
-                guard (30...220).contains(bpm) else { return nil }
+                guard (30...220).contains(bpm) else { continue }
                 let confidence = Int(report[2])
                 let statusByte = report[3]
                 let phaseByte = report[4]
@@ -296,7 +301,7 @@ public struct AACPPacketParser: Sendable {
     /// and Service `0x13` (Heart Rate Monitoring), supporting both explicit-zero (`4A 04 08 <svc> 10 00`)
     /// and protobuf-omitted-zero (`4A 02 08 <svc>`) wire forms observed on FW 9B47.
     public static func parseRTBuddyServiceAck(from bytes: [UInt8]) -> UInt8? {
-        guard bytes.count >= 21,
+        guard bytes.count >= 20,
               bytes[0] == 0x04, bytes[1] == 0x00, bytes[2] == 0x04, bytes[3] == 0x00,
               bytes[4] == 0x17, bytes[5] == 0x00,
               bytes[8] == 0x10, bytes[9] == 0x00,
@@ -305,14 +310,14 @@ public struct AACPPacketParser: Sendable {
         }
         let n = bytes.count
         // Form A: `[0x4A, 0x04, 0x08, serviceID, 0x10, 0x00]`
-        if n >= 23,
+        if n >= 22,
            bytes[n - 6] == 0x4A,
            bytes[n - 5] == 0x04,
            bytes[n - 4] == 0x08,
            bytes[n - 2] == 0x10,
            bytes[n - 1] == 0x00 {
             let serviceID = bytes[n - 3]
-            if serviceID == 0x0E || serviceID == 0x13 {
+            if [14,19,20,84].contains(serviceID) {
                 return serviceID
             }
         }
@@ -321,7 +326,7 @@ public struct AACPPacketParser: Sendable {
            bytes[n - 3] == 0x02,
            bytes[n - 2] == 0x08 {
             let serviceID = bytes[n - 1]
-            if serviceID == 0x0E || serviceID == 0x13 {
+            if [14,19,20,84].contains(serviceID) {
                 return serviceID
             }
         }
@@ -344,7 +349,7 @@ public struct AACPPacketParser: Sendable {
                       bytes[i + 2] == 0x08,
                       bytes[i + 4] == 0x10 else { continue }
                 let serviceID = bytes[i + 3]
-                guard serviceID == 0x0E || serviceID == 0x13 else { continue }
+                guard [14,19,20,84].contains(serviceID) else { continue }
                 // Decode protobuf varint starting at i + 5
                 var val: UInt64 = 0
                 var shift: UInt64 = 0

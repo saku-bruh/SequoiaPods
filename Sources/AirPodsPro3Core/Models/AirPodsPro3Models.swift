@@ -190,7 +190,7 @@ public struct SpatialAudioStatus: Equatable, Sendable {
 
     public var sectionTitle: String {
         guard isAvailable else { return "Spatial Audio" }
-        return isMultichannel ? "Spatial Audio" : "Spatialize Stereo"
+        return channelCount == 2 && !isDolbyFormat ? "Spatialize Stereo" : "Spatial Audio"
     }
 
     public var statusSubtitle: String {
@@ -198,10 +198,14 @@ public struct SpatialAudioStatus: Equatable, Sendable {
         if isDolbyFormat && mode == .off {
             return "\(formatLabel ?? "Dolby Atmos") Available"
         }
-        if let formatLabel, !formatLabel.isEmpty {
-            return formatLabel
+        // Generic HAL overrides can survive track changes. Require channel
+        // evidence for surround, even if the driver advertises Spatial Audio.
+        if let label = formatLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !label.isEmpty, !["multichannel", "multi-channel", "multi channel", "stereo"].contains(label.lowercased()) {
+            return label
         }
-        return isMultichannel ? "Multichannel" : "Stereo"
+        if channelCount > 2 { return "Multichannel" }
+        return channelCount == 1 ? "Mono" : "Stereo"
     }
 
     /// True ONLY when an active Dolby track (`Dolby Atmos` / `Dolby Audio`) is playing.

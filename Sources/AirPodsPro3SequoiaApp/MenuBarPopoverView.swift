@@ -78,6 +78,8 @@ public struct MenuBarPopoverView: View {
                 isConnected: manager.state.isConnected,
                 isPausedByStereoHFP: stereoHFP.state.isActivelyHighStereo,
                 isAACPSessionActive: manager.advancedSessionActive,
+                trackingWarning: spatialController.trackingWarning,
+                isTrackingInactive: spatialController.isTrackingInactive,
                 onSelectMode: { mode in
                     spatialController.setMode(mode)
                 },
@@ -224,8 +226,8 @@ public struct MenuBarPopoverView: View {
                         Text("Hearing Protection")
                             .font(.system(size: 12))
                             .lineLimit(1)
-                        if manager.state.hearingHealth.ppeHearingProtectionEnabled {
-                            Text("\(manager.state.hearingHealth.ppeCapLeveldB) dBA")
+                        if manager.state.hearingHealth.ppeHearingProtectionEnabled, let limit = manager.reportedPPELimit {
+                            Text("\(limit) dBA")
                                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(Color(nsColor: .systemGreen))
                                 .padding(.horizontal, 5.5)
@@ -249,35 +251,18 @@ public struct MenuBarPopoverView: View {
                         .labelsHidden()
                         .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring)
                     }
-                    .help("Hearing Protection (PPE, AACP 0x37/0x38) — caps loud ambient noise on AirPods Pro 3")
-
-                    if manager.state.hearingHealth.ppeHearingProtectionEnabled && manager.aacpSessionPhase.isActive {
-                        HStack(spacing: 8) {
-                            Text("Cap")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                            Slider(
-                                value: Binding(
-                                    get: { Double(manager.state.hearingHealth.ppeCapLeveldB) },
-                                    set: { manager.setPPECapLevel(Int($0.rounded()), immediate: false) }
-                                ),
-                                in: 75...100,
-                                step: 1,
-                                onEditingChanged: { editing in
-                                    if !editing {
-                                        manager.setPPECapLevel(manager.state.hearingHealth.ppeCapLeveldB, immediate: true)
-                                    }
-                                }
-                            )
-                            .controlSize(.mini)
-                        }
+                    .help("The AirPods report this limit. EN 352 Protection limits media playback to 82 dBA.")
+                    if manager.state.hearingHealth.ppeHearingProtectionEnabled && manager.reportedPPELimit == 82 {
+                        Text("Media limit reported by AirPods")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
                     }
                 }
 
                 Divider()
                     .padding(.vertical, 8)
 
-                // Heart Rate Monitor (RTBuddy Service 0x13) — health sensor; auto-starts zero-drop AACP if toggled while off.
+                // Heart Rate Monitor (RTBuddy) — health sensor; auto-starts zero-drop AACP if toggled while off.
                 HStack(spacing: 6) {
                     Text("Heart Rate Monitor")
                         .font(.system(size: 12))
@@ -340,7 +325,7 @@ public struct MenuBarPopoverView: View {
                     .labelsHidden()
                     .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring)
                 }
-                .help("Optical Heart Rate Monitor (RTBuddy 0x13) — streams live BPM while at least one AirPod is in ear (~5–15 s sensor lock)")
+                .help("Wear at least one AirPod. The first reading can take several seconds while the sensor locks on.")
 
                 Divider()
                     .padding(.vertical, 8)
@@ -1380,6 +1365,7 @@ private struct ListeningModeUnifiedTrack: View, Animatable {
                             .frame(height: 13)
                     }
                     .padding(.horizontal, 3)
+                    .offset(y: 1.5)
                     .frame(width: max(1, pill.width), height: thumbHeight)
                     .offset(x: inset + pill.x, y: inset)
                     .opacity(railOpacity)
@@ -1491,6 +1477,7 @@ private struct ListeningModeUnifiedTrack: View, Animatable {
                 .frame(height: 13)
         }
         .padding(.horizontal, 2)
+        .offset(y: 1.5)
         .help(helpText(for: mode))
     }
 
@@ -1565,18 +1552,26 @@ private struct DolbyAtmosLettering: View {
     M42 0 L45 0 L45 7.3 C49 3.2 57 6 57 13 C57 20 49 22.8 45 18.7 L45 20 L42 20 Z
     M49.5 8.4 C55.5 8.4 55.5 17.6 49.5 17.6 C43.5 17.6 43.5 8.4 49.5 8.4 Z
     M57.5 6 L61 6 L65 15.8 L69 6 L72.3 6 L64 25 L60.7 25 L63.4 19.5 Z
-    M76 20 L84 0 L87 0 L95 20 L92 20 L90 15 L81 15 L79 20 Z
-    M82 12.4 L89 12.4 L85.5 3.5 Z
-    M95 6 L98 6 L98 2 L100.7 2 L100.7 6 L104.5 6 L104.5 8.5 L100.7 8.5 L100.7 15.5 Q100.7 18.3 104.5 17.5 L104.5 20 Q98 21.3 98 15.5 L98 8.5 L95 8.5 Z
-    M107 6 L109.6 6 L109.6 7.6 Q114 3.4 117.6 8 Q121 4.1 125 6.5 Q128 8 128 12 L128 20 L125.3 20 L125.3 12 Q125.3 8.2 122 8.2 Q118.8 8.2 118.8 12 L118.8 20 L116.1 20 L116.1 12 Q116.1 8.2 113 8.2 Q109.7 8.2 109.7 12 L109.7 20 L107 20 Z
-    M137.5 5.6 C147.3 5.6 147.3 20.4 137.5 20.4 C127.7 20.4 127.7 5.6 137.5 5.6 Z
-    M137.5 8.2 C143.7 8.2 143.7 17.8 137.5 17.8 C131.3 17.8 131.3 8.2 137.5 8.2 Z
-    M156.8 8.4 L154.7 9.7 C153 7 149.4 7.7 149.4 9.7 C149.4 12.1 157 10.9 157 16 C157 21.1 149 22 146.4 17.4 L148.6 16 C150.1 18.9 154.4 18.5 154.4 16.3 C154.4 13.5 146.8 15 146.8 9.8 C146.8 5 154 4 156.8 8.4 Z
+    """
+
+    // A separate, lighter stroke keeps Atmos distinct at menu-bar size.
+    private static let atmos = """
+    M77 20 L85 1 L86 1 L94 20 M79.7 14 L91.3 14
+    M95 7 L104 7 M99 2 L99 15 Q99 20 104.5 18.8
+    M108 20 L108 6 M108 11 C108 5 117.5 4 117.5 11 L117.5 20
+    M117.5 11 C117.5 5 127 4 127 11 L127 20
+    M137.5 6.5 C146.2 6.5 146.2 19.5 137.5 19.5 C128.8 19.5 128.8 6.5 137.5 6.5 Z
+    M156 9 C153 4.5 147.5 6.7 147.5 9.6 C147.5 13.8 156 11.6 156 16.2 C156 20.1 149.4 20.9 147 16.7
     """
 
     var body: some View {
-        SVGPathShape(svgPath: Self.outlines, viewBox: CGSize(width: 157, height: 25))
-            .fill(style: FillStyle(eoFill: true))
+        let box = CGSize(width: 157, height: 25)
+        ZStack {
+            SVGPathShape(svgPath: Self.outlines, viewBox: box)
+                .fill(style: FillStyle(eoFill: true))
+            SVGPathShape(svgPath: Self.atmos, viewBox: box)
+                .stroke(style: StrokeStyle(lineWidth: 0.72, lineJoin: .round))
+        }
             .frame(width: 62.8, height: 10)
             .offset(y: 0.5)
             .accessibilityLabel("Dolby Atmos")
@@ -1637,6 +1632,8 @@ public struct SequoiaSpatialAudioCard: View {
     public let isConnected: Bool
     public let isPausedByStereoHFP: Bool
     public let isAACPSessionActive: Bool
+    public let trackingWarning: String?
+    public let isTrackingInactive: Bool
     public let onSelectMode: (SpatialAudioMode) -> Void
     public let onOpenAccessibilitySettings: () -> Void
     public let onEndAACPSession: (() -> Void)?
@@ -1648,6 +1645,8 @@ public struct SequoiaSpatialAudioCard: View {
         isConnected: Bool,
         isPausedByStereoHFP: Bool = false,
         isAACPSessionActive: Bool = false,
+        trackingWarning: String? = nil,
+        isTrackingInactive: Bool = false,
         onSelectMode: @escaping (SpatialAudioMode) -> Void,
         onOpenAccessibilitySettings: @escaping () -> Void = {
             SpatialAudioController.openHeadTrackingAccessibilitySettings()
@@ -1658,6 +1657,8 @@ public struct SequoiaSpatialAudioCard: View {
         self.isConnected = isConnected
         self.isPausedByStereoHFP = isPausedByStereoHFP
         self.isAACPSessionActive = isAACPSessionActive
+        self.trackingWarning = trackingWarning
+        self.isTrackingInactive = isTrackingInactive
         self.onSelectMode = onSelectMode
         self.onOpenAccessibilitySettings = onOpenAccessibilitySettings
         self.onEndAACPSession = onEndAACPSession
@@ -1702,13 +1703,14 @@ public struct SequoiaSpatialAudioCard: View {
     }
 
     private var showHeadTrackBanner: Bool {
-        isConnected && (isAACPSessionActive || status.isHeadTrackingDisabledByAccessibility || status.headTrackingBlockedByAppName != nil)
+        isConnected && (trackingWarning != nil || isAACPSessionActive || status.isHeadTrackingDisabledByAccessibility || status.headTrackingBlockedByAppName != nil)
     }
 
     private var effectiveDisplayedMode: SpatialAudioMode {
-        // While SequoiaPods holds AACP (PSM 0x1001), bluetoothd receives zero 0x0E head-tracking IMU frames
-        // even if coreaudiod still reports htst == 1; reflect Fixed rather than falsely highlighting Head Tracked.
-        if isAACPSessionActive && status.mode == .headTracked {
+        // Override to Fixed only when head tracking is genuinely inactive (AACP holds PSM 0x1001,
+        // macOS paused head tracking, or a bud is out of ear). Never hide CoreAudio's true
+        // Head Tracked state on a transient stall warning.
+        if (isAACPSessionActive || isTrackingInactive) && status.mode == .headTracked {
             return .fixed
         }
         return status.mode
@@ -1782,6 +1784,7 @@ public struct SequoiaSpatialAudioCard: View {
                         .frame(height: 12)
                 }
                 .padding(.horizontal, 2)
+                .offset(y: 1)
             }
 
             if showHeadTrackBanner {
@@ -1826,6 +1829,17 @@ public struct SequoiaSpatialAudioCard: View {
                             ? "SoundSource's Audio Routing Kit (ARK) pauses macOS Head Tracking while processing AirPods audio. Uncheck \"Audio Processing\" under SoundSource → Audio Devices → AirPods → Advanced."
                             : "\(blocker) (Audio Routing Kit) is holding an active route or default-output capture on your AirPods, which pauses macOS Head Tracking. Disable \(blocker) or remove its AirPods / Default Output route to restore Head Tracking."
                     )
+                } else if let trackingWarning, !status.isHeadTrackingDisabledByAccessibility {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(warningTint)
+                        Text(trackingWarning).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        if status.isHeadTrackingAvailable {
+                            Button("Retry") { onSelectMode(.headTracked) }
+                                .buttonStyle(.plain).foregroundStyle(warningTint)
+                        }
+                    }
+                    .font(.system(size: 10, weight: .medium))
                 } else {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -1895,9 +1909,9 @@ public struct SequoiaSpatialAudioCard: View {
             Image(systemName: "person.fill")
                 .font(.system(size: 13.5, weight: .medium))
         case .fixed:
-            PrivateSystemSymbolView(name: "person.spatialaudio.stereo.fill", size: 14.5)
+            PrivateSystemSymbolView(name: "person.spatialaudio.stereo.fill", size: 14.0)
         case .headTracked:
-            PrivateSystemSymbolView(name: "person.spatialaudio.fill", size: 14.5)
+            PrivateSystemSymbolView(name: "person.spatialaudio.fill", size: 13.5)
         }
     }
 }

@@ -80,7 +80,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     private var pendingCustomEQPersistWorkItem: DispatchWorkItem?
     private var pendingChimeVolumeSendWorkItem: DispatchWorkItem?
     private var pendingCaseToneVolumeSendWorkItem: DispatchWorkItem?
-    private var pendingPPECapSendWorkItem: DispatchWorkItem?
+    @Published public private(set) var reportedPPELimit: Int?
+    private var hrGeneration = 0
+    private var hrRetried = false
     private var pendingConversationalAwareness: Bool?
     private var pendingPersonalizedVolume: Bool?
     private var pendingOptimizedChargeLimit: Bool?
@@ -227,7 +229,11 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                 self.pendingHeartRateMonitoring = nil
                 self.pendingPPEHearingProtection = nil
             }
-            if !phase.isActive && self.state.heartRateMonitoringEnabled {
+            if !phase.isActive { self.reportedPPELimit = nil }
+            if !phase.isActive && !phase.isInFlight && self.state.heartRateMonitoringEnabled {
+                self.hrGeneration += 1
+                self.heartRateTimeoutWorkItem?.cancel()
+                self.heartRateErrorStatus = "Disconnected"
                 self.state.heartRateMonitoringEnabled = false
                 self.state.latestHeartRate = nil
             }
@@ -245,21 +251,33 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             self?.aacpTrafficSummary = AirPodsHardwareSwitchController.shared.trafficSummary
         }
 
-        // 1. Register for Classic Bluetooth connections (hopped safely to MainActor)
-        if connectNotification == nil {
-            connectNotification = IOBluetoothDevice.register(
+        // 1. Register for Classic Bluetooth connections off the main thread so macOS Sequoia's
+        // +[IOBluetoothCoreBluetoothCoordinator sharedInstance] semaphore wait cannot stall the UI.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let note = IOBluetoothDevice.register(
                 forConnectNotifications: self,
-                selector: #selector(handleBluetoothDeviceConnected(_:device:))
+                selector: #selector(self.handleBluetoothDeviceConnected(_:device:))
             )
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.connectNotification == nil {
+                    self.connectNotification = note
+                } else {
+                    note?.unregister()
+                }
+            }
         }
 
         // 2. Register for IOKit Power Source notifications (instant 1% battery & charging updates)
         registerPowerSourceNotifications()
 
-        // 3. Direct fast lookup by cached MAC address (no slow Bluetooth discovery scan)
-        connectCachedDeviceDirectly()
+        // 3. Direct fast lookup by cached MAC address once the run loop is active
+        DispatchQueue.main.async { [weak self] in
+            self?.connectCachedDeviceDirectly()
+        }
 
-        // 4. Start 2.0s live hardware synchronization timer
+        // 4. Start 1.0s live hardware synchronization timer
         startLiveHardwarePollTimer()
 
         // 5. Subscribe to bluetoothd's iCloud-decrypted 0x2029 (Closed U2 Case) & 0x2027 BLE logs
@@ -497,7 +515,10 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             state.serialNumber = serial
         }
 
-        // Only fall back to CBClassicPeer battery if IOKit had no readings yet (`0` on CBClassicPeer means unavailable)
+        // Only fall back to CBClassicPeer battery when no reading is available at all yet
+        // (`0` on CBClassicPeer means unavailable). CBClassicPeer can retain stale cached
+        // percentages (e.g. 79/78) for hours when AACP disconnects; never overwrite live BLE
+        // or persisted readings with it.
         if !hasReceivedLiveL2CAPBattery && !AirPodsHardwareSwitchController.shared.hasActiveAACPSocket {
             if state.leftBattery < 0, let left = peer.value(forKey: "batteryPercentLeft") as? Int, (1...100).contains(left) {
                 state.leftBattery = left
@@ -963,8 +984,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         pendingChimeVolumeSendWorkItem = nil
         pendingCaseToneVolumeSendWorkItem?.cancel()
         pendingCaseToneVolumeSendWorkItem = nil
-        pendingPPECapSendWorkItem?.cancel()
-        pendingPPECapSendWorkItem = nil
+        reportedPPELimit = nil
         pendingConversationalAwareness = nil
         pendingPersonalizedVolume = nil
         pendingOptimizedChargeLimit = nil
@@ -979,21 +999,28 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                 preDuckVolume = nil
             }
         }
-        let needsHRMFlush = state.heartRateMonitoringEnabled
+        let needsHRMFlush = state.heartRateMonitoringEnabled && aacpSessionPhase.isActive
         if needsHRMFlush {
             stopHeartRateSession()
         }
+        hrGeneration += 1
+        heartRateTimeoutWorkItem?.cancel()
+        state.heartRateMonitoringEnabled = false
+        state.latestHeartRate = nil
         advancedSessionActive = false
         hasReceivedLiveL2CAPBattery = false
         if !reconnect || !resetLink {
             aacpSessionPhase = .inactive
         }
         aacpTrafficSummary = ""
+        if reconnect && resetLink && aacpSessionPhase.isActive {
+            SpatialAudioController.shared.prepareForControlChannelReset()
+        }
         AirPodsHardwareSwitchController.shared.endAACPSession(
             macAddress: state.macAddress,
             reconnect: reconnect,
             resetLink: resetLink,
-            flushDelay: needsHRMFlush ? 0.18 : 0
+            flushDelay: needsHRMFlush ? 0.30 : 0
         )
         persistAndReloadWidgets()
     }
@@ -1025,38 +1052,48 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     public func startHeartRateSession() {
+        hrRetried = false
+        beginHeartRateAttempt()
+    }
+
+    private func beginHeartRateAttempt() {
+        hrGeneration += 1
+        let generation = hrGeneration
         heartRateErrorStatus = nil
         state.latestHeartRate = nil
-        let initialFrames = hrMachine.beginActivation()
-        for frame in initialFrames {
-            sendAACPFrame(frame, summary: "HRM Step 1: STOP_HEAD (0x0E)")
-        }
-
-        // Send HR_ON + START_HR cleanly after STOP_HEAD settles (avoiding redundant CONNECT0/CONNECT4
-        // frames that receive 0x85 on an already-claimed Channel #2).
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self, self.state.heartRateMonitoringEnabled, self.aacpSessionPhase.isActive else { return }
-            self.sendAACPFrame(RTBuddyHeartRateMachine.hrOnPayload, summary: "HRM Step 2a: HR_ON (0x30 = 1)")
-            self.sendAACPFrame(RTBuddyHeartRateMachine.startHRStreamPayload, summary: "HRM Step 2b: START_HR (0x13 @ 1Hz)")
-        }
-
-        // Safety timeout: never spin "Measuring…" forever if AirPods silently decline to stream PPG.
-        heartRateTimeoutWorkItem?.cancel()
-        let timeout = DispatchWorkItem { [weak self] in
-            guard let self, self.state.heartRateMonitoringEnabled, self.state.latestHeartRate == nil else { return }
-            self.stopHeartRateSession()
-            if self.state.combinedBudsBattery >= 0 && self.state.combinedBudsBattery <= 20 {
-                self.heartRateErrorStatus = "Low Battery"
-            } else {
-                self.heartRateErrorStatus = "No Signal"
+        for (delay, frame) in hrMachine.activation() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+                guard let self, self.hrGeneration == generation, self.state.heartRateMonitoringEnabled,
+                      self.aacpSessionPhase.isActive else { return }
+                self.sendAACPFrame(frame, summary: "HRM activation")
             }
+        }
+        armHeartRateTimeout(seconds: 14)
+    }
+
+    private func armHeartRateTimeout(seconds: Double) {
+        heartRateTimeoutWorkItem?.cancel()
+        let generation = hrGeneration
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.hrGeneration == generation, self.state.heartRateMonitoringEnabled else { return }
+            let low = (0...20).contains(self.state.combinedBudsBattery)
+            let worn = self.state.isLeftInEar || self.state.isRightInEar
+            if !low && worn && !self.hrRetried && self.aacpSessionPhase.isActive {
+                self.hrRetried = true
+                for frame in self.hrMachine.stopActivation() { self.sendAACPFrame(frame, summary: "HRM retry cleanup") }
+                self.beginHeartRateAttempt()
+                return
+            }
+            self.stopHeartRateSession()
+            self.heartRateErrorStatus = low ? "Low Battery" : (worn ? "No Signal" : "Put in Ear")
             self.persistAndReloadWidgets()
         }
         heartRateTimeoutWorkItem = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 25.0, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: timeout)
     }
 
     public func stopHeartRateSession() {
+        hrGeneration += 1
         heartRateTimeoutWorkItem?.cancel()
         heartRateTimeoutWorkItem = nil
         state.heartRateMonitoringEnabled = false
@@ -1087,31 +1124,6 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             summary: "Hearing Protection → \(enabled ? "ON" : "OFF")"
         )
         persistAndReloadWidgets()
-    }
-
-    public func setPPECapLevel(_ dBA: Int, immediate: Bool = true) {
-        let clamped = max(75, min(100, dBA))
-        state.hearingHealth.ppeCapLeveldB = clamped
-
-        pendingPPECapSendWorkItem?.cancel()
-        let sendNow: () -> Void = { [weak self] in
-            guard let self else { return }
-            self.sendAACPFrame(
-                AACPPacketBuilder.setPPECapLevel(dBA: clamped),
-                summary: "Hearing Protection Cap → \(clamped) dBA"
-            )
-        }
-        if immediate {
-            sendNow()
-            persistAndReloadWidgets()
-        } else {
-            let work = DispatchWorkItem { [weak self] in
-                sendNow()
-                self?.persistAndReloadWidgets()
-            }
-            pendingPPECapSendWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: work)
-        }
     }
 
     public func applyHearingHealthConfiguration(_ config: HearingHealthConfiguration) {
@@ -1310,31 +1322,24 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
         switch event {
         case .handshakeAck, .connect4Ack, .rtBuddyServiceAck:
-            guard state.heartRateMonitoringEnabled else { return }
-            // Track RTBuddy service ACK cleanly; startHeartRateSession already sends HR_ON + START_HR.
-            if case .rtBuddyServiceAck(let serviceID) = event, serviceID == 0x13 {
-                heartRateErrorStatus = nil
-            }
+            break
 
-        case .rtBuddyServiceError(let serviceID, _):
-            guard serviceID == 0x13, state.heartRateMonitoringEnabled else { return }
-            heartRateTimeoutWorkItem?.cancel()
-            heartRateTimeoutWorkItem = nil
-            state.heartRateMonitoringEnabled = false
-            state.latestHeartRate = nil
-            if state.combinedBudsBattery >= 0 && state.combinedBudsBattery <= 20 {
+        case .rtBuddyServiceError(let serviceID, let code):
+            guard [19,20,84].contains(serviceID), state.heartRateMonitoringEnabled else { return }
+            NSLog("SequoiaPods HRM service %d returned 0x%08X", serviceID, code)
+            // One service can reject a request while the other returns valid reports.
+            if (0...20).contains(state.combinedBudsBattery) {
+                stopHeartRateSession()
                 heartRateErrorStatus = "Low Battery"
-            } else {
-                heartRateErrorStatus = "Unavailable"
+                persistAndReloadWidgets()
             }
-            persistAndReloadWidgets()
 
         case .heartRateStatus(let code):
             guard state.heartRateMonitoringEnabled, code != 0 else { return }
-            if state.combinedBudsBattery >= 0 && state.combinedBudsBattery <= 20 {
+            if (0...20).contains(state.combinedBudsBattery) {
+                stopHeartRateSession()
                 heartRateErrorStatus = "Low Battery"
-            } else {
-                heartRateErrorStatus = "Sensor Busy"
+                persistAndReloadWidgets()
             }
 
         case .batteryUpdate(let readings):
@@ -1447,6 +1452,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                 state.hearingHealth.ppeHearingProtectionEnabled = (first == 0x01)
             case .ppeCapLevelConfig:
                 if (75...100).contains(Int(first)) {
+                    reportedPPELimit = Int(first)
                     state.hearingHealth.ppeCapLeveldB = Int(first)
                 }
             case .chimeVolume:
@@ -1525,8 +1531,8 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
         case .heartRateSample(let sample):
             guard state.heartRateMonitoringEnabled, (state.isLeftInEar || state.isRightInEar) else { return }
-            heartRateTimeoutWorkItem?.cancel()
-            heartRateTimeoutWorkItem = nil
+            if state.latestHeartRate == nil { NSLog("SequoiaPods HRM validated live sensor report") }
+            armHeartRateTimeout(seconds: 12)
             heartRateErrorStatus = nil
             recordHeartRateSample(sample)
 
@@ -1857,8 +1863,79 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         }
     }
 
+    public struct AudioAccessoryBatteryUpdate: Equatable, Sendable {
+        public let macAddress: String
+        public let isLeft: Bool
+        public let level: Int
+    }
+
+    /// Parses live per-bud battery levels broadcast by AirPods Pro 3 and logged by
+    /// `audioaccessoryd` (`BTSmartRoutingDaemon`). Unlike `CBClassicPeer`'s cached
+    /// `batteryPercentLeft`/`batteryPercentRight` (which can stay stale for hours when
+    /// AACP drops), these reflect the live BLE `0x2027`/`0x2028` advertisement payload.
+    public nonisolated static func parseAudioAccessoryBatteryUpdates(fromLogChunk chunk: String) -> [AudioAccessoryBatteryUpdate] {
+        var results: [AudioAccessoryBatteryUpdate] = []
+        for rawLine in chunk.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard line.contains("Wx Device found/updated:"),
+                  line.contains("AdvD <4c000719012720") || line.contains("AdvD <4c000719012820"),
+                  let bdaRange = line.range(of: "BDA "),
+                  let battRange = line.range(of: "Batt M +") else {
+                continue
+            }
+            let addrToken = line[bdaRange.upperBound...]
+                .split(whereSeparator: { $0.isWhitespace || $0 == "," })
+                .first
+                .map(String.init) ?? ""
+            guard !addrToken.isEmpty else { continue }
+
+            let pctDigits = line[battRange.upperBound...]
+                .prefix(while: { $0.isNumber })
+            guard let level = Int(pctDigits), (0...100).contains(level) else { continue }
+
+            let isLeft: Bool
+            if line.contains("bud is Primary/Left") {
+                isLeft = true
+            } else if line.contains("bud is Secondary/Right") {
+                isLeft = false
+            } else {
+                continue
+            }
+            results.append(AudioAccessoryBatteryUpdate(macAddress: addrToken, isLeft: isLeft, level: level))
+        }
+        return results
+    }
+
+    public func applyAudioAccessoryBatteryUpdate(_ update: AudioAccessoryBatteryUpdate) {
+        let targetAddr = state.macAddress.replacingOccurrences(of: "-", with: ":")
+        let updateAddr = update.macAddress.replacingOccurrences(of: "-", with: ":")
+        if !targetAddr.isEmpty && targetAddr.caseInsensitiveCompare(updateAddr) != .orderedSame {
+            return
+        }
+        guard !(hasReceivedLiveL2CAPBattery && AirPodsHardwareSwitchController.shared.hasActiveAACPSocket) else {
+            return
+        }
+        var changed = false
+        if update.isLeft {
+            if state.leftBattery != update.level {
+                state.leftBattery = update.level
+                SharedBatteryStore.shared.saveLastBudBattery(left: update.level)
+                changed = true
+            }
+        } else {
+            if state.rightBattery != update.level {
+                state.rightBattery = update.level
+                SharedBatteryStore.shared.saveLastBudBattery(right: update.level)
+                changed = true
+            }
+        }
+        if changed {
+            persistAndReloadWidgets()
+        }
+    }
+
     private static let bluetoothdLogPredicate =
-        "subsystem == \"com.apple.bluetooth\" AND ((category == \"CBDaemonServer\" AND ((eventMessage CONTAINS \"AMfD <4c 00 07\" AND (eventMessage CONTAINS \"06 29 20\" OR eventMessage CONTAINS \"01 27 20\" OR eventMessage CONTAINS \"01 28 20\")) OR eventMessage CONTAINS \"PID 0x2027\" OR eventMessage CONTAINS \"PID 0x2028\")) OR (category == \"Server.AACP\" AND eventMessage CONTAINS[c] \"control cmd 0x3B\"))"
+        "(subsystem == \"com.apple.bluetooth\" AND ((category == \"CBDaemonServer\" AND ((eventMessage CONTAINS \"AMfD <4c 00 07\" AND (eventMessage CONTAINS \"06 29 20\" OR eventMessage CONTAINS \"01 27 20\" OR eventMessage CONTAINS \"01 28 20\")) OR eventMessage CONTAINS \"PID 0x2027\" OR eventMessage CONTAINS \"PID 0x2028\")) OR (category == \"Server.AACP\" AND eventMessage CONTAINS[c] \"control cmd 0x3B\"))) OR (process == \"audioaccessoryd\" AND category == \"BTSmartRoutingDaemon\" AND eventMessage CONTAINS \"Wx Device found/updated:\" AND eventMessage CONTAINS \"Batt M +\")"
 
     private func startBluetoothdMagicPairingLogStream() {
         guard logStreamProcess == nil else { return }
@@ -1889,6 +1966,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                 let packets = Self.parseAPP3AMfDPackets(fromLogChunk: text)
                 let statusUpdates = Self.parseAPP3StatusUpdates(fromLogChunk: text)
                 let deocUpdates = Self.parseAPP3DEOCSettingUpdates(fromLogChunk: text)
+                let aaBatteries = Self.parseAudioAccessoryBatteryUpdates(fromLogChunk: text)
                 await MainActor.run {
                     for pkt in packets {
                         if let decoded = BLEProximityDecryptor.parseProximityAdvertisement(
@@ -1905,6 +1983,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                     if let latestDEOC = deocUpdates.last {
                         AirPodsPro3BluetoothManager.shared.applyBluetoothdDEOCSettingUpdate(latestDEOC)
                     }
+                    for update in aaBatteries {
+                        AirPodsPro3BluetoothManager.shared.applyAudioAccessoryBatteryUpdate(update)
+                    }
                 }
             }
         }
@@ -1915,7 +1996,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         stream.arguments = [
             "stream",
             "--style", "compact",
-            "--predicate", predicate
+            "--predicate", "(\(predicate)) OR (process == 'relatived' AND eventMessage CONTAINS '[CMMediaSession]' AND (eventMessage CONTAINS 'Not starting head tracking' OR eventMessage CONTAINS 'Tracking stalled' OR eventMessage CONTAINS 'Tracking stagnation ended' OR eventMessage CONTAINS 'Starting source DM' OR eventMessage CONTAINS 'Stopping push updates' OR eventMessage CONTAINS 'CMPose,q.x,'))"
         ]
         let pipe = Pipe()
         stream.standardOutput = pipe
@@ -1958,8 +2039,14 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             let packets = Self.parseAPP3AMfDPackets(fromLogChunk: completedText)
             let statusUpdates = Self.parseAPP3StatusUpdates(fromLogChunk: completedText)
             let deocUpdates = Self.parseAPP3DEOCSettingUpdates(fromLogChunk: completedText)
-            guard !packets.isEmpty || !statusUpdates.isEmpty || !deocUpdates.isEmpty else { return }
+            let aaBatteries = Self.parseAudioAccessoryBatteryUpdates(fromLogChunk: completedText)
+            let motion = completedText.split(separator: "\n").compactMap { SpatialAudioController.MotionUpdate(line: String($0)) }
+            guard !motion.isEmpty || !packets.isEmpty || !statusUpdates.isEmpty || !deocUpdates.isEmpty || !aaBatteries.isEmpty else { return }
             Task { @MainActor in
+                for event in motion { SpatialAudioController.shared.handleMotionUpdate(event) }
+                for update in aaBatteries {
+                    AirPodsPro3BluetoothManager.shared.applyAudioAccessoryBatteryUpdate(update)
+                }
                 for pkt in packets {
                     if let decoded = BLEProximityDecryptor.parseProximityAdvertisement(
                         manufacturerData: pkt,

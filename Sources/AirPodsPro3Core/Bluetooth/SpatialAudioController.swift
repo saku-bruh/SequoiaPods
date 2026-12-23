@@ -43,6 +43,80 @@ public final class SpatialAudioController: ObservableObject {
 
     @Published public private(set) var status = SpatialAudioStatus()
 
+    @Published public private(set) var trackingWarning: String?
+    @Published public private(set) var isTrackingInactive: Bool = false
+    private var motionIssue: MotionUpdate?
+    private var motionClient: UInt32?
+    private var stallCheck: Task<Void, Never>?
+
+    public enum MotionUpdate: Equatable, Sendable {
+        case missingEar, stalled, started, running, stopped
+        public init?(line: String) {
+            guard line.contains("relatived["), line.contains("[CMMediaSession]") else { return nil }
+            if line.contains("Not starting head tracking because one bud is out of ear") {
+                self = .missingEar
+            } else if line.contains("Tracking stalled") {
+                self = .stalled
+            } else if line.contains("Starting source DM") {
+                self = .started
+            } else if line.contains("Tracking stagnation ended") {
+                self = .running
+            } else if line.contains("Stopping push updates") {
+                self = .stopped
+            } else if line.contains("CMPose,q.x,") {
+                // relatived logs identity (0,0,0,1) when not tracking and a fixed 5° pitch
+                // placeholder (0,0.087156,0,0.996195) on startup. Any other CMPose confirms
+                // live head-tracking pose updates are flowing (emitted every ~5s).
+                let isIdentity = line.contains("CMPose,q.x,0.000000,q.y,0.000000,q.z,0.000000,q.w,1.000000")
+                let isStartupPlaceholder = line.contains("CMPose,q.x,0.000000,q.y,0.087156,q.z,0.000000,q.w,0.996195")
+                guard !isIdentity && !isStartupPlaceholder else { return nil }
+                self = .running
+            } else {
+                return nil
+            }
+        }
+    }
+
+    func handleMotionUpdate(_ event: MotionUpdate) {
+        if event == .stopped {
+            clearMotionIssue()
+            refresh()
+            return
+        }
+        guard let id = resolveAirPodsOutputDeviceID(),
+              getUInt32Property(AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDefaultOutputDevice) == id,
+              let client = getUInt32Property(id, selector: FourCC.acsc), client > 0,
+              getUInt32Property(id, selector: FourCC.htst) == 1 else { return }
+        stallCheck?.cancel()
+        if event == .stalled {
+            // relatived routinely emits "Tracking stalled" ~0.3s after Starting source DM
+            // during normal initialization and may never emit "Tracking stagnation ended".
+            // Wait longer than its 5s CMPose heartbeat before surfacing a real stall.
+            stallCheck = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(6.5)) } catch { return }
+                guard let self,
+                      self.observedDeviceID == id,
+                      self.getUInt32Property(id, selector: FourCC.acsc) == client,
+                      self.getUInt32Property(id, selector: FourCC.htst) == 1 else { return }
+                self.motionClient = client
+                self.motionIssue = .stalled
+                self.refresh()
+            }
+        } else {
+            motionClient = client
+            motionIssue = (event == .running || event == .started) ? nil : event
+            refresh()
+        }
+    }
+
+    private func clearMotionIssue() {
+        stallCheck?.cancel()
+        motionIssue = nil
+        motionClient = nil
+        if trackingWarning != nil { trackingWarning = nil }
+        if isTrackingInactive { isTrackingInactive = false }
+    }
+
     private enum FourCC {
         static let spap: UInt32 = 0x73706170 // 'spap' SpatialAudioSupported
         static let spav: UInt32 = 0x73706176 // 'spav' SpatialCCIsAvailable (Dolby Atmos / Multichannel)
@@ -80,8 +154,39 @@ public final class SpatialAudioController: ObservableObject {
     private var lastModeWriteMode: SpatialAudioMode?
     private var lastModeWriteUptime: TimeInterval = -.infinity
     private var appActiveObserver: NSObjectProtocol?
-    private var lastStuckHeadTrackingRestoreUptime: TimeInterval = -.infinity
-    private var arkRejectedRestoreUntilUptime: TimeInterval = -.infinity
+    private var reconnectRecovery: Task<Void, Never>?
+
+    /// Preserve an enabled preference only over our own Bluetooth reset. A
+    /// normal refresh or a deliberate Settings change must never enable it.
+    func prepareForControlChannelReset() {
+        reconnectRecovery?.cancel()
+        guard !targetMacAddress.isEmpty, !Self.isAccessibilityHeadTrackingDisabled(),
+              let device = resolveAirPodsOutputDeviceID(),
+              getUInt32Property(AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDefaultOutputDevice) == device,
+              let uid = getCFStringProperty(device, selector: kAudioDevicePropertyDeviceUID) else { return }
+        let target = targetMacAddress
+        reconnectRecovery = Task { @MainActor [weak self] in
+            for _ in 0..<12 {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, self.targetMacAddress == target else { return }
+                guard AirPodsHardwareSwitchController.shared.sessionPhase == .inactive,
+                      let current = self.resolveAirPodsOutputDeviceID(),
+                      self.getCFStringProperty(current, selector: kAudioDevicePropertyDeviceUID) == uid,
+                      self.getUInt32Property(AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDefaultOutputDevice) == current else { continue }
+                // Give the routing service time to restore its saved preference first.
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard self.targetMacAddress == target, AirPodsHardwareSwitchController.shared.sessionPhase == .inactive,
+                      self.resolveAirPodsOutputDeviceID() == current,
+                      self.getUInt32Property(AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDefaultOutputDevice) == current,
+                      Self.isAccessibilityHeadTrackingDisabled(), Self.doesARKRememberHeadTrackingEnabled(),
+                      Self.detectARKHeadTrackingOverrideAppName(airPodsOutputUID: uid, isAirPodsDefaultOutput: true) == nil else { return }
+                Self.setAccessibilityHeadTrackingEnabled(true)
+                self.refresh()
+                return
+            }
+        }
+    }
+
     private static var lastSettingsOpenUptime: TimeInterval = -.infinity
 
     private init() {
@@ -301,8 +406,8 @@ public final class SpatialAudioController: ObservableObject {
     // htac may be zero while a route is being rebuilt. Only the Accessibility
     // preference can justify sending the user to System Settings.
     public nonisolated static func trackingState(accessibilityOff: Bool, blockedByApp: Bool,
-        available: Bool, driverAllowed: Bool, active: Bool) -> (available: Bool, showSettings: Bool) {
-        (!accessibilityOff && !blockedByApp && available && (driverAllowed || active),
+        available: Bool, driverAllowed: Bool) -> (available: Bool, showSettings: Bool) {
+        (!accessibilityOff && !blockedByApp && available && driverAllowed,
          accessibilityOff && !blockedByApp)
     }
 
@@ -318,6 +423,7 @@ public final class SpatialAudioController: ObservableObject {
 
     public func refresh() {
         guard let devID = resolveAirPodsOutputDeviceID() else {
+            clearMotionIssue()
             if observedDeviceID != kAudioObjectUnknown {
                 removeDeviceListeners()
             }
@@ -328,6 +434,7 @@ public final class SpatialAudioController: ObservableObject {
         }
 
         if devID != observedDeviceID {
+            clearMotionIssue()
             rebindDeviceListeners(deviceID: devID)
         }
 
@@ -349,58 +456,46 @@ public final class SpatialAudioController: ObservableObject {
 
         let hasLiveClient = acsc > 0 && Self.isValidSpatialClientPID(acsc)
         let isAvailable = (spap != 0) && (spav != 0 || spsv != 0) && hasLiveClient
-        let isMultichannel = (spav != 0) && (spsv == 0 || spnc > 2 || spfi == FourCC.qc3 || spfi == FourCC.ec3 || spfi == FourCC.ac3 || spfi == FourCC.apac)
-        var axDisabled = Self.isAccessibilityHeadTrackingDisabled()
-        var effectiveHtac = htac
-        var arkBlockerName: String? = nil
-
-        if axDisabled {
-            let detectedBlocker = Self.detectARKHeadTrackingOverrideAppName(
-                airPodsOutputUID: airPodsOutputUID,
-                isAirPodsDefaultOutput: isAirPodsDefaultOutput
-            )
-            let now = ProcessInfo.processInfo.systemUptime
-            if let detectedBlocker {
-                arkBlockerName = detectedBlocker
-            } else if axDisabled
-                        && Self.isProcessRunning(named: "arkaudiod")
-                        && Self.doesARKRememberHeadTrackingEnabled() {
-                // No known ARK client or virtual device is targeting AirPods, yet `AXSSpatialAudioHeadTracking`
-                // was left stuck at 0 after an earlier arkaudiod restart/crash. Recover it once (with 30s
-                // backoff if arkaudiod actively reverts it within 400ms).
-                if now < arkRejectedRestoreUntilUptime {
-                    arkBlockerName = "Audio Routing Kit"
-                } else if (now - lastStuckHeadTrackingRestoreUptime) >= 30.0 {
-                    lastStuckHeadTrackingRestoreUptime = now
-                    if Self.setAccessibilityHeadTrackingEnabled(true) {
-                        axDisabled = Self.isAccessibilityHeadTrackingDisabled()
-                        if !axDisabled {
-                            effectiveHtac = getUInt32Property(devID, selector: FourCC.htac) ?? 1
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                            guard let self else { return }
-                            if Self.isAccessibilityHeadTrackingDisabled() {
-                                self.arkRejectedRestoreUntilUptime = ProcessInfo.processInfo.systemUptime + 30.0
-                            }
-                            self.refresh()
-                        }
-                    }
-                }
-            }
-        }
+        // The available HAL control can differ from the source channel count.
+        let useMultichannelSelector = (spav != 0) && (spsv == 0 || spnc > 2 || spfi == FourCC.qc3 || spfi == FourCC.ec3 || spfi == FourCC.ac3 || spfi == FourCC.apac)
+        let axDisabled = Self.isAccessibilityHeadTrackingDisabled()
+        let arkBlockerName = axDisabled ? Self.detectARKHeadTrackingOverrideAppName(
+            airPodsOutputUID: airPodsOutputUID, isAirPodsDefaultOutput: isAirPodsDefaultOutput
+        ) : nil
 
         let tracking = Self.trackingState(accessibilityOff: axDisabled, blockedByApp: arkBlockerName != nil,
-                                          available: htav != 0, driverAllowed: effectiveHtac != 0, active: htst != 0)
+                                          available: htav != 0, driverAllowed: htac != 0)
         let headTrackingEnabled = tracking.available
         let headTrackingBlocked = tracking.showSettings
 
         let spatialEnabled: Bool = {
             if !isAvailable { return false }
-            return isMultichannel ? (spcs != 0) : (spss != 0 || spcs != 0)
+            return useMultichannelSelector ? (spcs != 0) : (spss != 0 || spcs != 0)
         }()
 
+        if !isAirPodsDefaultOutput || !isAvailable || !spatialEnabled || htst == 0 || (motionClient != nil && motionClient != acsc) {
+            clearMotionIssue()
+        }
+        let warning: String?
+        let inactive: Bool
+        if isAirPodsDefaultOutput && isAvailable && !axDisabled && htac == 0 {
+            warning = "Head Tracking paused by macOS"
+            inactive = true
+        } else if motionIssue == .missingEar {
+            warning = "Head Tracking needs both AirPods detected in ear"
+            inactive = true
+        } else if motionIssue == .stalled {
+            warning = "Head Tracking stopped receiving motion data"
+            inactive = false
+        } else {
+            warning = nil
+            inactive = false
+        }
+        if trackingWarning != warning { trackingWarning = warning }
+        if isTrackingInactive != inactive { isTrackingInactive = inactive }
+
         let resolvedMode: SpatialAudioMode = {
-            if let held = optimisticMode, Date() < optimisticHoldUntil, isAvailable {
+            if let held = optimisticMode, Date() < optimisticHoldUntil, isAvailable, held != .headTracked || headTrackingEnabled {
                 return held
             }
             guard spatialEnabled else { return .off }
@@ -418,13 +513,13 @@ public final class SpatialAudioController: ObservableObject {
             if let overrideStr = getCFStringProperty(devID, selector: FourCC.spfo), !overrideStr.isEmpty {
                 return overrideStr
             }
-            return isMultichannel ? "Multichannel" : "Stereo"
+            return nil
         }()
 
         let next = SpatialAudioStatus(
             isSupported: spap != 0,
             isAvailable: isAvailable,
-            isMultichannel: isMultichannel,
+            isMultichannel: spnc > 2,
             isHeadTrackingAvailable: headTrackingEnabled,
             isHeadTrackingDisabledByAccessibility: headTrackingBlocked,
             headTrackingBlockedByAppName: arkBlockerName,
@@ -438,7 +533,7 @@ public final class SpatialAudioController: ObservableObject {
         // reporting `isAvailable == false` (flashing "Paused (Stereo HFP)" / "Not Playing") or a
         // transient non-Dolby Stereo stream before the Atmos decoder re-attaches. Hold the
         // optimistic status across that brief renegotiation window so the UI never flickers.
-        if Date() < optimisticHoldUntil, let held = optimisticBaseStatus {
+        if Date() < optimisticHoldUntil, let held = optimisticBaseStatus, !headTrackingBlocked, trackingWarning == nil {
             if !next.isAvailable {
                 return
             }
@@ -454,6 +549,22 @@ public final class SpatialAudioController: ObservableObject {
 
     @discardableResult
     public func setMode(_ mode: SpatialAudioMode) -> Bool {
+        // Retry only on an explicit click. Restart the same player's motion
+        // session without resetting Bluetooth or changing the system preference.
+        if mode == .headTracked, motionIssue != nil, status.mode == .headTracked,
+           let device = resolveAirPodsOutputDeviceID(), let client = motionClient {
+            guard setMode(.fixed) else { return false }
+            clearMotionIssue()
+            let request = lastModeWriteUptime
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+                guard let self, self.lastModeWriteUptime == request,
+                      self.resolveAirPodsOutputDeviceID() == device,
+                      self.getUInt32Property(device, selector: FourCC.acsc) == client,
+                      !AirPodsHardwareSwitchController.shared.aacpSessionEnabled else { return }
+                _ = self.setMode(.headTracked)
+            }
+            return true
+        }
         let now = ProcessInfo.processInfo.systemUptime
         if mode == lastModeWriteMode && (now - lastModeWriteUptime) < 0.12 {
             return true
@@ -476,9 +587,8 @@ public final class SpatialAudioController: ObservableObject {
         if mode == .headTracked {
             let htav = getUInt32Property(devID, selector: FourCC.htav) ?? 0
             let htac = getUInt32Property(devID, selector: FourCC.htac) ?? 1
-            let active = getUInt32Property(devID, selector: FourCC.htst) == 1
             guard Self.trackingState(accessibilityOff: Self.isAccessibilityHeadTrackingDisabled(),
-                blockedByApp: false, available: htav != 0, driverAllowed: htac != 0, active: active).available else {
+                blockedByApp: false, available: htav != 0, driverAllowed: htac != 0).available else {
                 refresh()
                 return false
             }
@@ -559,6 +669,7 @@ public final class SpatialAudioController: ObservableObject {
     private func rebindDeviceListeners(deviceID explicitID: AudioDeviceID? = nil) {
         let devID = explicitID ?? resolveAirPodsOutputDeviceID() ?? kAudioObjectUnknown
         if devID == observedDeviceID { return }
+        clearMotionIssue()
         removeDeviceListeners()
         guard devID != kAudioObjectUnknown else { return }
 

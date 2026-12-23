@@ -80,6 +80,35 @@ public struct LowLatencyHardwareSnapshot: Equatable, Sendable {
     }
 }
 
+/// A short system sound is also an A2DP stream. Let the driver negotiate
+/// first and never fight an automatic fallback during the same playback run.
+public struct LowLatencyPlaybackGate {
+    public enum Action: Equatable { case idle, confirm, enable }
+    private var device: AudioDeviceID?
+    private var start: TimeInterval = 0
+    private var settled = false
+    public static let delay: TimeInterval = 1.25
+    public init() {}
+
+    public mutating func observe(deviceID: AudioDeviceID, eligible: Bool,
+                                 active: Bool, now: TimeInterval) -> Action {
+        guard eligible else {
+            device = nil
+            return .idle
+        }
+        if device != deviceID {
+            device = deviceID
+            start = now
+            settled = false
+        }
+        if active { settled = true }
+        guard !settled else { return .idle }
+        guard now - start >= Self.delay else { return .confirm }
+        settled = true
+        return .enable
+    }
+}
+
 public enum LowLatencyGameModeState: Equatable, Sendable {
     case unavailable
     case unsupported
@@ -472,7 +501,16 @@ public final class LowLatencyGameModeController: ObservableObject {
     private var transitionTimeoutWorkItem: DispatchWorkItem?
     private var pendingDesiredState: Bool?
     private var lastObservedOutputRunning = false
-    private var lastAppliedUID: String?
+    private var playbackGate = LowLatencyPlaybackGate()
+    private var playbackCheck: Task<Void, Never>?
+    private var playbackDevice: AudioDeviceID?
+
+    private func resetPlaybackCheck() {
+        playbackCheck?.cancel()
+        playbackCheck = nil
+        playbackDevice = nil
+        playbackGate = LowLatencyPlaybackGate()
+    }
     private var lastLolaWriteValue: Bool?
     private var lastLolaWriteUptime: TimeInterval = -.infinity
 
@@ -507,6 +545,7 @@ public final class LowLatencyGameModeController: ObservableObject {
     /// Clean teardown on app quit: releases CoreAudio listeners and resets `'lola' = 0` on live hardware.
     public func shutdownForTermination() {
         cancelFollowUps()
+        resetPlaybackCheck()
         if let liveSnap = LowLatencyHardware.discoverTargetAirPods(macAddress: targetMacAddress) ?? snapshot,
            (isEnabled || liveSnap.isGameModeActive),
            liveSnap.isInA2DP,
@@ -534,7 +573,7 @@ public final class LowLatencyGameModeController: ObservableObject {
             halLatencyMs = nil
             latencyMs = nil
             lastObservedOutputRunning = false
-            lastAppliedUID = nil
+            resetPlaybackCheck()
             pendingDesiredState = nil
             cancelTransitionTimeout()
             isTransitioning = false
@@ -561,6 +600,25 @@ public final class LowLatencyGameModeController: ObservableObject {
             scheduleFollowUpRefreshes(delays: [0.5, 1.5, 3.0])
         }
 
+        let eligible = isEnabled && snap.isSupported && snap.isInA2DP && snap.isLolaSettable
+            && snap.isOutputRunning && !targetMacAddress.isEmpty && !isTransitioning
+            && pendingDesiredState == nil && !StereoHFPController.shared.isEnabled
+        if !eligible || playbackDevice != snap.outputDeviceID {
+            resetPlaybackCheck()
+            if eligible { playbackDevice = snap.outputDeviceID }
+        }
+        let action = playbackGate.observe(deviceID: snap.outputDeviceID, eligible: eligible,
+                                          active: snap.isGameModeActive, now: ProcessInfo.processInfo.systemUptime)
+        if action == .confirm && playbackCheck == nil {
+            playbackCheck = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(LowLatencyPlaybackGate.delay)) }
+                catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.playbackCheck = nil
+                self.refresh() // Re-read route, output activity and mode before writing.
+            }
+        }
+
         // Immediately complete any pending toggle as soon as A2DP ('tacl') with settable 'lola' arrives,
         // without waiting out the safety timeout.
         if snap.isSupported {
@@ -575,24 +633,15 @@ public final class LowLatencyGameModeController: ObservableObject {
                         return
                     }
                 }
-                if !isTransitioning {
-                    let now = ProcessInfo.processInfo.systemUptime
-                    let recentlyWrote = (now - lastLolaWriteUptime) < 0.40
-                    let hasStaleLowJitter = (snap.dynamicJitterMs ?? 150) < 150
-                    if !isEnabled && (snap.isGameModeActive || hasStaleLowJitter) {
-                        if !(recentlyWrote && lastLolaWriteValue == false) {
-                            // Self-heal stranded gmav=1 or stale lola=1/dljl=60 immediately.
-                            applyHardwareLola(deviceID: snap.outputDeviceID, enabled: false)
-                            return
-                        }
-                    }
-                    if isEnabled && !snap.isGameModeActive && !stereoHFPActive {
-                        if !(recentlyWrote && lastLolaWriteValue == true) {
-                            lastAppliedUID = snap.outputUID
-                            applyHardwareLola(deviceID: snap.outputDeviceID, enabled: true)
-                            return
-                        }
-                    }
+                if action == .enable {
+                    applyHardwareLola(deviceID: snap.outputDeviceID, enabled: true)
+                    return
+                }
+                // Jitter is telemetry, not a command. It can remain low after playback stops.
+                if !isTransitioning && !isEnabled && snap.isGameModeActive && !targetMacAddress.isEmpty
+                    && (lastLolaWriteValue != false || ProcessInfo.processInfo.systemUptime - lastLolaWriteUptime > 5) {
+                    applyHardwareLola(deviceID: snap.outputDeviceID, enabled: false)
+                    return
                 }
             } else if !isTransitioning && snap.isInSCO && snap.isGameModeActive && !snap.isOutputRunning {
                 // Never leave gmav=1 active inside Stereo HFP (tsco) — forces bitcrunched 10ms HAoS codec 130.
@@ -619,6 +668,7 @@ public final class LowLatencyGameModeController: ObservableObject {
 
     private func handleToggleChanged() {
         cancelFollowUps()
+        resetPlaybackCheck()
         finishTransition()
         pendingDesiredState = nil
         let desired = isEnabled
@@ -650,15 +700,13 @@ public final class LowLatencyGameModeController: ObservableObject {
         }
 
         // Already matches hardware state.
-        if snap.isGameModeActive == desired {
-            lastAppliedUID = desired ? snap.outputUID : nil
+        if snap.isGameModeActive == desired && (desired || !snap.isInA2DP) {
             recomputeState(snap)
             return
         }
 
         // Fast path: A2DP ('tacl') exposes settable 'lola' directly.
         if snap.isInA2DP && snap.isLolaSettable {
-            lastAppliedUID = desired ? snap.outputUID : nil
             applyHardwareLola(deviceID: snap.outputDeviceID, enabled: desired)
             return
         }
@@ -670,7 +718,7 @@ public final class LowLatencyGameModeController: ObservableObject {
             let bounced = StereoHFPController.shared.performBriefA2DPBounce { [weak self] in
                 guard let self, self.transitionGeneration == gen else { return }
                 _ = LowLatencyHardware.setLowLatencyMode(deviceID, enabled: false)
-                self.lastAppliedUID = nil
+                self.resetPlaybackCheck()
                 self.finishTransition()
                 self.scheduleFollowUpRefreshes(delays: [0.3, 0.9])
             }
@@ -719,9 +767,12 @@ public final class LowLatencyGameModeController: ObservableObject {
     private func applyHardwareLola(deviceID: AudioDeviceID, enabled: Bool) {
         lastLolaWriteValue = enabled
         lastLolaWriteUptime = ProcessInfo.processInfo.systemUptime
-        let status = LowLatencyHardware.setLowLatencyMode(deviceID, enabled: enabled)
-        if status != noErr {
-            pendingDesiredState = enabled
+        // A failed write must not enqueue itself again on every confirmation.
+        _ = LowLatencyHardware.setLowLatencyMode(deviceID, enabled: enabled)
+        if enabled, snapshot?.isOutputRunning == true {
+            playbackDevice = deviceID
+            _ = playbackGate.observe(deviceID: deviceID, eligible: true, active: true,
+                                     now: lastLolaWriteUptime)
         }
         // Re-read immediately and schedule bounded confirmations for bluetoothd's
         // async jitter buffer transition (150 -> 60 -> 30 ms AoS, or 30 -> 60 -> 150 ms).

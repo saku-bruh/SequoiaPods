@@ -16,11 +16,33 @@ struct AirPodsPro3ProtocolRunner {
             }
         }
 
-        let transient = SpatialAudioController.trackingState(accessibilityOff: false, blockedByApp: false, available: true, driverAllowed: false, active: false)
+        let transient = SpatialAudioController.trackingState(accessibilityOff: false, blockedByApp: false, available: true, driverAllowed: false)
         check(!transient.showSettings && !transient.available, "Route transition must not trigger Accessibility prompt")
-        check(SpatialAudioController.trackingState(accessibilityOff: false, blockedByApp: false, available: true, driverAllowed: false, active: true).available, "Live tracking survives stale driver flag")
-        check(SpatialAudioController.trackingState(accessibilityOff: true, blockedByApp: false, available: true, driverAllowed: true, active: true).showSettings, "Respect explicit Accessibility disable")
-        check(!SpatialAudioController.trackingState(accessibilityOff: true, blockedByApp: true, available: true, driverAllowed: false, active: false).showSettings, "Routing blocker takes precedence")
+        check(SpatialAudioController.trackingState(accessibilityOff: false, blockedByApp: false, available: true, driverAllowed: true).available, "Tracking requires live driver permission")
+        typealias Motion = SpatialAudioController.MotionUpdate
+        let prefix = "relatived[1:2] [CMMediaSession] "
+        check(Motion(line: prefix + "#Warning Not starting head tracking because one bud is out of ear!") == .missingEar, "Missing ear report")
+        check(Motion(line: prefix + "Tracking stalled, likely due to data gap > 0.5s") == .stalled, "Motion stall")
+        check(Motion(line: prefix + "Tracking stagnation ended.") == .running, "Motion resumed")
+        check(Motion(line: prefix + "Starting source DM") == .started, "Motion started")
+        check(Motion(line: prefix + "Stopping push updates") == .stopped, "Motion stopped")
+        check(Motion(line: prefix + "CMPose,q.x,0.000000,q.y,0.000000,q.z,0.000000,q.w,1.000000,translation.x,0.000000") == nil, "Ignore identity pose")
+        check(Motion(line: prefix + "CMPose,q.x,0.000000,q.y,0.087156,q.z,0.000000,q.w,0.996195,translation.x,0.000000") == nil, "Ignore startup placeholder pose")
+        check(Motion(line: prefix + "CMPose,q.x,0.128662,q.y,0.008607,q.z,0.981654,q.w,0.140451,translation.x,0.000000") == .running, "Live CMPose clears startup stall")
+        check(Motion(line: "Music[1:2] [CMMediaSession] Tracking stalled") == nil, "Ignore unrelated sources")
+        check(SpatialAudioController.trackingState(accessibilityOff: true, blockedByApp: false, available: true, driverAllowed: true).showSettings, "Respect explicit Accessibility disable")
+        check(!SpatialAudioController.trackingState(accessibilityOff: true, blockedByApp: true, available: true, driverAllowed: false).showSettings, "Routing blocker takes precedence")
+
+        // Verify live audioaccessoryd per-bud battery parsing (ignores non-APP3 and stale CBClassicPeer cache)
+        let aaChunk = """
+        2026-12-23 23:00:22.193 Df audioaccessoryd[661:56141] [com.apple.bluetooth:BTSmartRoutingDaemon] Wx Device found/updated: SFBLEDevice ID bb00482d-1941-1000-8000-001ff3fb80df, BDA F8:1E:49:B0:31:96, RSSI -50 (0)t~U, Ch 37, AdvD <4c0007190127203555b95e000858b9b75dbc1244b0319661118481467b>, ST Status, Batt M +57%, headphone Status 0x193, bud is Primary/Left, source device count: 2
+        2026-12-23 23:00:22.475 Df audioaccessoryd[661:56be1] [com.apple.bluetooth:BTSmartRoutingDaemon] Wx Device found/updated: SFBLEDevice ID bb00482d-1941-1000-8000-001ff3fb80df, BDA F8:1E:49:B0:31:96, RSSI -58 (0)t~U, Ch 37, AdvD <4c0007190127205555b95c000858b7b95dbc1244b031966111e60c61d4>, ST Status, Batt M +55%, headphone Status 0x13, bud is Secondary/Right, source device count: 2
+        2026-12-23 23:00:22.500 Df audioaccessoryd[661:56be1] [com.apple.bluetooth:BTSmartRoutingDaemon] Wx Device found/updated: SFBLEDevice ID 00000000-0000-0000-0000-000000000000, BDA 4C:B9:10:83:41:1D, RSSI -60, Ch 37, AdvD <4c000719010e203555b95e000858b9b75dbc1244b0319661118481467b>, ST Status, Batt M +99%, bud is Primary/Left
+        """
+        let aaUpdates = AirPodsPro3BluetoothManager.parseAudioAccessoryBatteryUpdates(fromLogChunk: aaChunk)
+        check(aaUpdates.count == 2, "Must parse only AirPods Pro 3 audioaccessoryd battery updates")
+        check(aaUpdates[0].macAddress == "F8:1E:49:B0:31:96" && aaUpdates[0].isLeft && aaUpdates[0].level == 57, "Must parse Primary/Left 57%")
+        check(aaUpdates[1].macAddress == "F8:1E:49:B0:31:96" && !aaUpdates[1].isLeft && aaUpdates[1].level == 55, "Must parse Secondary/Right 55%")
 
         // 1. Test Real AirPods Pro 3 (`0x2027`) BLE Packet Pair when Left is in Ear (`0x33` & `0x53`)
         let pktLeftPrimary = Data([
@@ -617,6 +639,16 @@ struct AirPodsPro3ProtocolRunner {
         check(dolbyAtmosOffStatus.statusSubtitle == "Dolby Atmos Available", "Dolby Atmos when Spatial Audio is Off must say 'Dolby Atmos Available'")
         check(dolbyAudioStatus.isDolbyFormat == true && dolbyAudioStatus.isDolbyActive == true, "Active Dolby Audio track must show Dolby logo")
         check(stereoSpatialStatus.isDolbyFormat == false, "Stereo track must NOT show Dolby logo")
+        var source = multichannelSpatialStatus
+        for (count, expected) in [(0,"Stereo"), (1,"Mono"), (2,"Stereo"), (6,"Multichannel"), (8,"Multichannel")] {
+            source.channelCount = count
+            source.formatLabel = "Multichannel"
+            check(source.statusSubtitle == expected, "Classify source with stale HAL override and \(count) channels")
+            source.formatLabel = nil
+            check(source.statusSubtitle == expected, "Classify source with no override and \(count) channels")
+        }
+        source.channelCount = 2
+        check(source.sectionTitle == "Spatialize Stereo", "Ignore multichannel control flag for stereo title")
         check(multichannelSpatialStatus.isDolbyFormat == false, "Non-Dolby Multichannel track must NOT show Dolby logo")
         check(notPlayingDolbyLabel.isDolbyFormat == false, "Not Playing state must NOT show Dolby logo")
 
@@ -702,6 +734,18 @@ struct AirPodsPro3ProtocolRunner {
         check(llSnapA2DP.isInA2DP && !llSnapA2DP.isInSCO, "A2DP snapshot must identify tacl profile")
         check(abs((llSnapA2DP.halLatencyMs ?? 0) - 160.0) < 0.01, "7680 frames @ 48 kHz must equal 160.0 ms HAL latency")
 
+        var gate = LowLatencyPlaybackGate()
+        func observe(_ time: Double, running: Bool = true, active: Bool = false, device: UInt32 = 138) -> LowLatencyPlaybackGate.Action {
+            gate.observe(deviceID: device, eligible: running, active: active, now: time)
+        }
+        check(observe(0) == .confirm && observe(0.56, running: false) == .idle, "Ignore brief system sounds")
+        check(observe(2, running: false) == .idle, "No low latency writes while idle")
+        check(observe(3) == .confirm && observe(4) == .confirm && observe(4.3) == .enable, "Wait for sustained playback")
+        check(observe(5) == .idle && observe(12) == .idle, "Do not repeat a rejected write")
+        check(observe(13, active: true) == .idle && observe(14) == .idle, "Respect mid-stream fallback")
+        check(observe(15, device: 139) == .confirm && observe(17, device: 139) == .enable, "Re-arm for a new route")
+        check(observe(20, active: true) == .idle && observe(22) == .idle, "Let native activation win")
+
         let llSnapSCO = LowLatencyHardwareSnapshot(
             outputDeviceID: 115, outputUID: "F8-1E-49-B0-31-96:output",
             isSupported: true, isGameModeActive: true, hasLolaProperty: false, isLolaSettable: false,
@@ -734,7 +778,22 @@ struct AirPodsPro3ProtocolRunner {
             0x08, 0xD5, 0x0B, 0x10, 0x03, 0x3A, 0x06, 0x08, 0x13, 0x1A, 0x02, 0x02, 0x01
         ])
         check(AACPPacketParser.parse(hrStatusPkt) == .heartRateStatus(code: 0x01), "RTBuddy 3a 06 08 13 1a 02 02 01 must parse as heartRateStatus(1)")
-        check(RTBuddyHeartRateMachine.stopHRStreamPayload[23] == 0x01, "stopHRStreamPayload must use Report ID 0x01 so FW 9B47 returns 4a 02 08 13 ACK")
+        let v2Ack = Data([4,0,4,0,23,0,0,0,16,0,8,0,8,86,16,1,74,2,8,20])
+        check(AACPPacketParser.parse(v2Ack) == .rtBuddyServiceAck(serviceID: 20), "Short sequence number on HR v2 ACK")
+        let warmup: [UInt8] = [58,22,8,20,26,18,1,100,20,2,0,2,0,0,0,0,0,0,0,0,0,16,2,129]
+        check(AACPPacketParser.parseHeartRateReport(from: warmup) == nil, "Ignore sensor warm-up")
+        var machine = RTBuddyHeartRateMachine()
+        let start = machine.activation()
+        check(start.map { $0.0 } == [400,580,800,980,1200,1320,2200,2700], "HR startup timing")
+        check(start.filter { $0.1.count == 30 }.map { $0.1[20] } == [84,20], "Start both candidate services")
+        check(start.last!.1.suffix(4) == Data([64,66,15,0]) && start.last!.1[16] == 2, "1 Hz with sensor log type")
+        check(machine.stopActivation().map { $0.count } == [30,30,11], "Stop both streams and switch HR off")
+        for service: UInt8 in [19,20,84] {
+            var report: [UInt8] = [58,22,8,service,26,18,1,72,192] + Array(repeating: 0, count: 12) + [32,0,0]
+            check(AACPPacketParser.parseHeartRateReport(from: report)?.bpm == 72, "HR service report")
+            report[8] = 0
+            check(AACPPacketParser.parseHeartRateReport(from: report) == nil, "Ignore low confidence reports")
+        }
 
         print("ALL \(passed) SEQUOIAPODS TELEMETRY, IN-EAR, OPTIMIZED CHARGING, HAPTICS, EQ, LOW LATENCY, HRM & ACCENT COLOR CHECKS PASSED.")
     }

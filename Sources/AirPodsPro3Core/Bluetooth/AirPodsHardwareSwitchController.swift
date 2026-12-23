@@ -530,7 +530,7 @@ public final class AirPodsHardwareSwitchController {
         let source = DispatchSource.makeReadSource(fileDescriptor: sock, queue: .main)
         source.setEventHandler { [weak self] in
             guard let self, self.sessionGeneration == gen else { return }
-            var buf = [UInt8](repeating: 0, count: 4096)
+            var buf = [UInt8](repeating: 0, count: 65536)
             while true {
                 let n = recv(sock, &buf, buf.count, MSG_DONTWAIT)
                 if n > 0 {
