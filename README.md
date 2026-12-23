@@ -9,64 +9,51 @@
 </p>
 
 <p align="center">
-  <img src="Assets/screenshot-widgets.png" alt="SequoiaPods Desktop and Notification Center Battery Widgets (Default Gray & AMOLED Black)" width="820">
+  <img src="Assets/screenshot-widgets.png" alt="SequoiaPods Desktop and Notification Center Battery Widgets" width="820">
 </p>
 
 <p align="center">
-  <img src="Assets/screenshot-popover.png" alt="SequoiaPods Menu Bar Popover (Active Noise Control & In-Case Optimized Charging)" width="760">
+  <img src="Assets/screenshot-popover.png" alt="SequoiaPods Menu Bar Popover" width="760">
 </p>
 
 ---
 
-A menu bar app and WidgetKit extension that brings **AirPods Pro 3** support to **macOS Sequoia (15.x)**, which shipped before the Pro 3 existed. Sequoia pairs with them and plays audio, but it has no Pro 3 glyphs (`airpods.pro.gen3` / `airpods.pro.gen3.chargingcase.wireless.fill`) and falls back to generic over-ear headphone icons in widgets. SequoiaPods adds the SF Symbols 7 AirPods Pro 3 glyphs, 1:1 Desktop & Notification Center battery widgets, and native noise-control UI.
+macOS Sequoia shipped before AirPods Pro 3 existed, so it lacks Pro 3 glyphs (`airpods.pro.gen3` / `airpods.pro.gen3.chargingcase.wireless.fill`), Desktop battery widgets, and newer H3 features. SequoiaPods fills that gap with a lightweight menu bar app and WidgetKit extension.
 
-## What it does
+## Features
 
-- **1:1 macOS Sequoia Battery Widgets (`Small`, `Medium`, `Large`):** Desktop and Notification Center widgets built with WidgetKit featuring SF Symbols 7 AirPods Pro 3 headphone (`airpods.pro.gen3`, `.left`, `.right`) and buttonless U2 MagSafe Case (`airpods.pro.gen3.chargingcase.wireless.fill`) icons, smooth charging bolt & Optimized Charging plug cutouts, and persistent last-known Case battery tracking.
-- **Default Gray & AMOLED Black Widget Backgrounds:** Toggle between native macOS Sequoia gray and pure `#000000` AMOLED Black right from **Settings → Batteries Widget**.
-- **macOS Accent Color Aware:** Follows System Settings → Appearance → Accent color automatically — stays native green/red in **Multicolor**, matches **Blue, Purple, Pink, Red, Orange, Yellow, Green, or Graphite** when selected, and preserves the low-battery warning color switch (red across non-red schemes, high-contrast Low Power amber-yellow for the Red accent scheme).
-- **Strict AirPods Pro 3 Filtering & 1% Telemetry:** Matches only genuine AirPods Pro 3 (`0x2027` / `0x2028`) and the A3122 U2 MagSafe Case (`0x2029`), ignoring other AirPods models and rejecting encrypted over-the-air BLE ciphertext so battery levels stay accurate when the case is closed.
-- **Optimized Battery Charging (80% Limit):** Displays a dedicated plug indicator and `"80% Limit"` / `"Optimized"` status when macOS or AirPods pause charging at 80%.
-- **Smart Noise Control & In-Case Detection:** Off, Transparency, Adaptive, and Noise Cancellation buttons route through `CBClassicPeer` (staying in sync with Control Center and preserving Apple handoff), automatically lock when both buds are in the case, and unlock as soon as at least one AirPod is in your ear.
-- **Volume & Settings:** A Sequoia-style sound slider that tracks keyboard/Control Center volume changes, Noise Cancellation with One AirPod, Off listening mode, ear detection, automatic connection, microphone side, Open at Login, and widget earbud ring grouping (`Automatic`, `Combined`, `Split L / R`).
-- **Minimal Permissions:** Requests only Bluetooth (no Full Disk Access or Motion permissions).
-
-It keeps `bluetoothd`'s native control session intact during normal operation, so **handoff between your Mac, iPhone, and iPad keeps working**, along with audio ownership and Control Center.
+- **1:1 Battery Widgets (`Small`, `Medium`, `Large`):** Desktop & Notification Center widgets with SF Symbols 7 AirPods Pro 3 & U2 MagSafe Case icons, Default Gray and pure `#000000` AMOLED Black backgrounds, and automatic macOS Accent Color matching.
+- **Accurate AirPods Pro 3 Telemetry:** Filters strictly to AirPods Pro 3 (`0x2027` / `0x2028`) and the A3122 case (`0x2029`). Reads live per-bud battery levels from `audioaccessoryd` BLE broadcasts so stale `CBClassicPeer` caches don't get stuck.
+- **Spatial Audio & Dolby Atmos:** Native CoreAudio control for **Off / Fixed / Head Tracked** across Dolby Atmos, Dolby Audio, Multichannel, and Stereo — zero AACP takeover during normal playback.
+- **Noise Control & Adaptive Audio Slider:** Off, Transparency, Adaptive, and ANC over `CBClassicPeer` (preserving Apple handoff and Control Center sync). When Adaptive Audio (AACP) is active, the bar expands into a continuous **Adaptive strength slider**.
+- **Adaptive Audio (AACP) Features:** Toggle on-demand for **Conversational Awareness**, **Adaptive Volume**, **Hearing Protection** (shows the device-reported EN 352 limit, e.g. `82 dBA`), **Heart Rate Monitor** (live BPM via RTBuddy), and **Optimized Charge Limit (80%)** with *Charge to Full Until Tomorrow*.
+- **Audio Transport & Latency:** **Use MacBook Mic** (saved across restarts; pauses Stereo Call Audio and restores it when the lid closes), **Instant AirPods Mic**, **Stereo Call Audio** (48 kHz HFP), and **Low Latency** (`60 ms`).
 
 ## Requirements
 
 - macOS 15.0 (Sequoia) or later, Apple silicon
-- AirPods Pro 3 (`A3063` / `A3064`, case `A3122`), paired with the Mac
-- Bluetooth permission for the app (prompted on first launch)
+- AirPods Pro 3 (`A3063` / `A3064`, case `A3122`) paired with the Mac
+- Bluetooth permission (microphone permission is optional, only for Instant AirPods Mic)
 
 ## Build & Install
 
 ```bash
 swift build -c release
-bash Scripts/build_app_bundle.sh   # builds app + WidgetKit .appex, generates AppIcon.icns, ad-hoc signs, installs to /Applications, and registers widget
-```
-
-With full Xcode installed this works as-is. With only the Command Line Tools on a macOS 27 machine, point the build at an older SDK if needed:
-
-```bash
-export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 bash Scripts/build_app_bundle.sh
 ```
 
-The app is ad-hoc signed. On first launch, right-click it and choose Open, or run `xattr -cr /Applications/SequoiaPods.app`.
+The script builds the app and embedded WidgetKit extension, generates `AppIcon.icns`, ad-hoc signs both, installs to `/Applications/SequoiaPods.app`, and registers the widget.
 
-## Why there's no Adaptive strength slider, Conversational Awareness or Heart Rate in default mode
+If macOS blocks the ad-hoc signed build on first launch:
 
-On macOS 26 and later, System Settings has an Adaptive strength slider (0–100%), Conversational Awareness, and heart-rate readings for the Pro 3.
+```bash
+xattr -cr /Applications/SequoiaPods.app
+```
 
-**How these features travel.** AirPods talk to their host over a Bluetooth control channel called AACP (L2CAP PSM `0x1001`). Adaptive strength is control command `0x2E`, Conversational Awareness is `0x28`, and heart rate and speech events (`0x4B`) travel over the same channel.
+## Notes on AACP
 
-**macOS owns that channel.** As soon as the AirPods connect, `bluetoothd` opens its own AACP session for handoff to your iPhone and iPad, audio ownership, battery updates, and Control Center's noise control. The AirPods accept one AACP host per device.
-
-**The proper route is Apple-only.** macOS 26+ changes these settings through `CBController.modifyDevice:settings:completion:` and `AADeviceManager.sendDeviceConfig:`. Calling either from a third-party app is refused with `Missing entitlement: com.apple.bluetooth.system` and `Missing entitlement 'com.apple.AudioAccessoryServices'`.
-
-So SequoiaPods keeps handoff and system stability intact by routing mode switches through `CBClassicPeer`, while keeping the AACP protocol builders (`AACPPacketBuilder`, `RTBuddyHeartRateMachine`) in the source tree.
+In default mode, `bluetoothd` owns the AirPods' AACP channel (L2CAP PSM `0x1001`), keeping handoff, Head Tracking, and Control Center working. When you toggle an AACP-only feature on, SequoiaPods briefly takes over that channel; toggling **Adaptive Audio (AACP)** off hands control back to macOS.
 
 ## Credits
 
-The AACP opcodes and control-command IDs follow the protocol work done by the [LibrePods](https://github.com/librepods-org/librepods) project.
+AACP opcodes and control-command IDs follow the protocol work by [LibrePods](https://github.com/librepods-org/librepods).
