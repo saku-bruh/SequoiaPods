@@ -18,7 +18,7 @@
 
 ---
 
-macOS Sequoia shipped before AirPods Pro 3 existed, so it lacks Pro 3 glyphs (`airpods.pro.gen3` / `airpods.pro.gen3.chargingcase.wireless.fill`), Desktop battery widgets, and newer H3 features. SequoiaPods fills that gap with a lightweight menu bar app and WidgetKit extension.
+macOS Sequoia shipped before AirPods Pro 3 existed, so it lacks Pro 3 glyphs (`airpods.pro.gen3` / `airpods.pro.gen3.chargingcase.wireless.fill`), Desktop battery widgets, and newer AirPods Pro 3 controls. SequoiaPods fills that gap with a lightweight menu bar app and WidgetKit extension.
 
 ## Features
 
