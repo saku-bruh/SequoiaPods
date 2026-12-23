@@ -2,8 +2,34 @@ import AirPodsPro3Core
 import AppKit
 import SwiftUI
 
+@MainActor
+private final class SessionDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let manager = AirPodsPro3BluetoothManager.shared
+        guard manager.advancedSessionActive || manager.aacpSessionPhase == .restoring else { return .terminateNow }
+        if manager.aacpSessionPhase != .restoring {
+            let alert = NSAlert()
+            alert.messageText = "Reconnect AirPods and quit?"
+            alert.informativeText = "Returning Head Tracking and Handoff to macOS briefly interrupts audio. Cancel to keep listening."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Reconnect and Quit")
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+            manager.endAdvancedSession(reconnect: true)
+        }
+        Task { @MainActor in
+            for _ in 0..<100 {
+                if !manager.advancedSessionActive && manager.aacpSessionPhase != .restoring { break }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            sender.reply(toApplicationShouldTerminate: !manager.advancedSessionActive && manager.aacpSessionPhase != .restoring)
+        }
+        return .terminateLater
+    }
+}
+
 @main
 struct SequoiaPodsApp: App {
+    @NSApplicationDelegateAdaptor(SessionDelegate.self) private var sessionDelegate
     @StateObject private var btManager = AirPodsPro3BluetoothManager.shared
 
     init() {

@@ -119,7 +119,8 @@ public struct MenuBarPopoverView: View {
                         Text(popoverAACPSubtitle)
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     Spacer(minLength: 4)
@@ -420,7 +421,23 @@ public struct MenuBarPopoverView: View {
 
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 6) {
-                    Text("Instant Mic")
+                    Text("Use MacBook Mic")
+                        .font(.system(size: 12))
+                    Spacer(minLength: 4)
+                    Toggle("Use MacBook Mic", isOn: $stereoHFP.useMacBookMic)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                }
+                .disabled(stereoHFP.lidClosed)
+                .opacity(stereoHFP.lidClosed ? 0.5 : 1)
+                .help(stereoHFP.lidClosed ? "Open the lid to use the MacBook microphone." : "Use the built-in mic with AirPods output. Stereo Call Audio resumes when the lid closes or this override is off.")
+
+                Divider()
+                    .padding(.vertical, 8)
+
+                HStack(spacing: 6) {
+                    Text("Instant AirPods Mic")
                         .font(.system(size: 12))
                         .lineLimit(1)
                     if stereoHFP.prewarmMic {
@@ -475,7 +492,7 @@ public struct MenuBarPopoverView: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .labelsHidden()
-                    .disabled((!manager.state.isConnected || !stereoHFP.isSupported) && !stereoHFP.isEnabled)
+                    .disabled(stereoHFP.macMicActive || ((!manager.state.isConnected || !stereoHFP.isSupported) && !stereoHFP.isEnabled))
                 }
                 .help("\(stereoHFP.state.detailText). Note: holds AirPods in HFP call transport (tsco) while on so calls stay at 48 kHz; toggle off for A2DP music & Spatial Audio.")
 
@@ -625,7 +642,7 @@ public struct MenuBarPopoverView: View {
         case .takingOver, .verifying:
             return "Zero-drop L2CAP claim in progress…"
         case .active:
-            return "Head Tracking & Handoff paused · toggle off to restore"
+            return "Head Tracking & Handoff paused.\nTurn off Adaptive Audio to resume."
         case .restoring:
             return "Reconnecting macOS Bluetooth…"
         case .rejected(let detail), .failed(let detail):
@@ -1536,6 +1553,36 @@ public struct SequoiaListeningModeButtons: View {
 
 // MARK: - Native macOS Spatial Audio Card (Dolby Atmos / Multichannel & Spatialize Stereo: Off / Fixed / Head Tracked)
 
+/// Geometric lettering measured from the Music reference at 2x.
+/// Keep the y descender below the emblem's baseline.
+private struct DolbyAtmosLettering: View {
+    private static let outlines = """
+    M0 0 L7 0 C20 0 20 20 7 20 L0 20 Z
+    M3.1 3 L7 3 C16 3 16 17 7 17 L3.1 17 Z
+    M26 5.5 C36 5.5 36 20.5 26 20.5 C16 20.5 16 5.5 26 5.5 Z
+    M26 8.4 C32 8.4 32 17.6 26 17.6 C20 17.6 20 8.4 26 8.4 Z
+    M36 0 L39 0 L39 20 L36 20 Z
+    M42 0 L45 0 L45 7.3 C49 3.2 57 6 57 13 C57 20 49 22.8 45 18.7 L45 20 L42 20 Z
+    M49.5 8.4 C55.5 8.4 55.5 17.6 49.5 17.6 C43.5 17.6 43.5 8.4 49.5 8.4 Z
+    M57.5 6 L61 6 L65 15.8 L69 6 L72.3 6 L64 25 L60.7 25 L63.4 19.5 Z
+    M76 20 L84 0 L87 0 L95 20 L92 20 L90 15 L81 15 L79 20 Z
+    M82 12.4 L89 12.4 L85.5 3.5 Z
+    M95 6 L98 6 L98 2 L100.7 2 L100.7 6 L104.5 6 L104.5 8.5 L100.7 8.5 L100.7 15.5 Q100.7 18.3 104.5 17.5 L104.5 20 Q98 21.3 98 15.5 L98 8.5 L95 8.5 Z
+    M107 6 L109.6 6 L109.6 7.6 Q114 3.4 117.6 8 Q121 4.1 125 6.5 Q128 8 128 12 L128 20 L125.3 20 L125.3 12 Q125.3 8.2 122 8.2 Q118.8 8.2 118.8 12 L118.8 20 L116.1 20 L116.1 12 Q116.1 8.2 113 8.2 Q109.7 8.2 109.7 12 L109.7 20 L107 20 Z
+    M137.5 5.6 C147.3 5.6 147.3 20.4 137.5 20.4 C127.7 20.4 127.7 5.6 137.5 5.6 Z
+    M137.5 8.2 C143.7 8.2 143.7 17.8 137.5 17.8 C131.3 17.8 131.3 8.2 137.5 8.2 Z
+    M156.8 8.4 L154.7 9.7 C153 7 149.4 7.7 149.4 9.7 C149.4 12.1 157 10.9 157 16 C157 21.1 149 22 146.4 17.4 L148.6 16 C150.1 18.9 154.4 18.5 154.4 16.3 C154.4 13.5 146.8 15 146.8 9.8 C146.8 5 154 4 156.8 8.4 Z
+    """
+
+    var body: some View {
+        SVGPathShape(svgPath: Self.outlines, viewBox: CGSize(width: 157, height: 25))
+            .fill(style: FillStyle(eoFill: true))
+            .frame(width: 62.8, height: 10)
+            .offset(y: 0.5)
+            .accessibilityLabel("Dolby Atmos")
+    }
+}
+
 /// Crisp vector Dolby Double-D emblem (`D Ɑ`) displayed strictly to the left of Dolby format labels
 /// (`Dolby Atmos` / `Dolby Audio`) when a Dolby track is actively playing.
 public struct DolbyLogoMark: Shape {
@@ -1634,19 +1681,18 @@ public struct SequoiaSpatialAudioCard: View {
     private var spatialSubtitleView: some View {
         if showDolbyLogo {
             let baseLabel = status.formatLabel ?? "Dolby Atmos"
-            if effectiveDisplayedMode == .off {
-                (Text(baseLabel)
-                    .font(.system(size: 11, weight: .light))
-                 + Text(" Available")
-                    .font(.system(size: 10.5, weight: .semibold)))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            } else {
-                Text(baseLabel)
-                    .font(.system(size: 11, weight: .light))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            HStack(spacing: 4) {
+                if baseLabel == "Dolby Atmos" {
+                    DolbyAtmosLettering()
+                } else {
+                    Text(baseLabel).font(.system(size: 11, weight: .light))
+                }
+                if effectiveDisplayedMode == .off {
+                    Text("Available").font(.system(size: 10.5, weight: .regular))
+                }
             }
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
         } else {
             Text(subtitleText)
                 .font(.system(size: 10.5, weight: .semibold))
@@ -1680,16 +1726,18 @@ public struct SequoiaSpatialAudioCard: View {
                 Text(status.sectionTitle)
                     .font(.system(size: 12, weight: .semibold))
                     .lineLimit(1)
-                Spacer()
-                HStack(spacing: 4) {
+                Spacer(minLength: 0)
+                HStack(spacing: 3) {
                     if showDolbyLogo {
                         DolbyLogoMark()
-                            .frame(width: 12.5, height: 8.5)
+                            .frame(width: 11.2, height: 8)
+                            .offset(y: -0.5)
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                     }
                     spatialSubtitleView
                 }
+                .fixedSize(horizontal: showDolbyLogo, vertical: true)
             }
             .transaction { $0.animation = nil }
 

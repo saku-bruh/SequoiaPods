@@ -16,6 +16,12 @@ struct AirPodsPro3ProtocolRunner {
             }
         }
 
+        let transient = SpatialAudioController.trackingState(accessibilityOff: false, blockedByApp: false, available: true, driverAllowed: false, active: false)
+        check(!transient.showSettings && !transient.available, "Route transition must not trigger Accessibility prompt")
+        check(SpatialAudioController.trackingState(accessibilityOff: false, blockedByApp: false, available: true, driverAllowed: false, active: true).available, "Live tracking survives stale driver flag")
+        check(SpatialAudioController.trackingState(accessibilityOff: true, blockedByApp: false, available: true, driverAllowed: true, active: true).showSettings, "Respect explicit Accessibility disable")
+        check(!SpatialAudioController.trackingState(accessibilityOff: true, blockedByApp: true, available: true, driverAllowed: false, active: false).showSettings, "Routing blocker takes precedence")
+
         // 1. Test Real AirPods Pro 3 (`0x2027`) BLE Packet Pair when Left is in Ear (`0x33` & `0x53`)
         let pktLeftPrimary = Data([
             0x4C, 0x00, 0x07, 0x19, 0x01, 0x27, 0x20, 0x33,

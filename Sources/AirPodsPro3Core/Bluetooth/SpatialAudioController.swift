@@ -122,6 +122,11 @@ public final class SpatialAudioController: ObservableObject {
     /// so external writes (e.g. System Settings or `arkaudiod`) are reflected immediately.
     public nonisolated static func isAccessibilityHeadTrackingDisabled() -> Bool {
         CFPreferencesAppSynchronize("com.apple.Accessibility" as CFString)
+        // libAccessibility can retain the old value across a route rebuild.
+        if let saved = CFPreferencesCopyAppValue("AXSSpatialAudioHeadTracking" as CFString,
+                                                 "com.apple.Accessibility" as CFString) as? NSNumber {
+            return saved.intValue == 0
+        }
         typealias GetterFn = @convention(c) () -> UInt8
         guard let handle = dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY | RTLD_NOLOAD)
                 ?? dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY),
@@ -237,7 +242,7 @@ public final class SpatialAudioController: ObservableObject {
         }
 
         // 2. Running ARK host apps. Prioritize non-excluded SoundSource, then Audio Hijack / Loopback,
-        //    then SoundSource even if ignored (e.g. per-app redirect targeting AirPods).
+        //    without blaming an excluded SoundSource output.
         let ssRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.rogueamoeba.soundsource").isEmpty
         if ssRunning && !isSoundSourceAudioProcessingDisabled(forOutputUID: airPodsOutputUID) {
             return "SoundSource"
@@ -251,9 +256,7 @@ public final class SpatialAudioController: ObservableObject {
                 return client.displayName
             }
         }
-        if ssRunning {
-            return "SoundSource"
-        }
+        // An excluded SoundSource output alone is not evidence of capture.
         return nil
     }
 
@@ -293,6 +296,14 @@ public final class SpatialAudioController: ObservableObject {
                 }
             }
         }
+    }
+
+    // htac may be zero while a route is being rebuilt. Only the Accessibility
+    // preference can justify sending the user to System Settings.
+    public nonisolated static func trackingState(accessibilityOff: Bool, blockedByApp: Bool,
+        available: Bool, driverAllowed: Bool, active: Bool) -> (available: Bool, showSettings: Bool) {
+        (!accessibilityOff && !blockedByApp && available && (driverAllowed || active),
+         accessibilityOff && !blockedByApp)
     }
 
     public func configure(macAddress: String) {
@@ -343,7 +354,7 @@ public final class SpatialAudioController: ObservableObject {
         var effectiveHtac = htac
         var arkBlockerName: String? = nil
 
-        if axDisabled || effectiveHtac == 0 {
+        if axDisabled {
             let detectedBlocker = Self.detectARKHeadTrackingOverrideAppName(
                 airPodsOutputUID: airPodsOutputUID,
                 isAirPodsDefaultOutput: isAirPodsDefaultOutput
@@ -378,9 +389,10 @@ public final class SpatialAudioController: ObservableObject {
             }
         }
 
-        let accessibilityAllowed = (effectiveHtac != 0) && !axDisabled
-        let headTrackingEnabled = (htav != 0) && accessibilityAllowed
-        let headTrackingBlocked = !accessibilityAllowed && (arkBlockerName == nil)
+        let tracking = Self.trackingState(accessibilityOff: axDisabled, blockedByApp: arkBlockerName != nil,
+                                          available: htav != 0, driverAllowed: effectiveHtac != 0, active: htst != 0)
+        let headTrackingEnabled = tracking.available
+        let headTrackingBlocked = tracking.showSettings
 
         let spatialEnabled: Bool = {
             if !isAvailable { return false }
@@ -464,8 +476,9 @@ public final class SpatialAudioController: ObservableObject {
         if mode == .headTracked {
             let htav = getUInt32Property(devID, selector: FourCC.htav) ?? 0
             let htac = getUInt32Property(devID, selector: FourCC.htac) ?? 1
-            let accessibilityAllowed = (htac != 0) && !Self.isAccessibilityHeadTrackingDisabled()
-            guard htav != 0 && accessibilityAllowed else {
+            let active = getUInt32Property(devID, selector: FourCC.htst) == 1
+            guard Self.trackingState(accessibilityOff: Self.isAccessibilityHeadTrackingDisabled(),
+                blockedByApp: false, available: htav != 0, driverAllowed: htac != 0, active: active).available else {
                 refresh()
                 return false
             }

@@ -126,7 +126,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 if self.advancedSessionActive {
                     // Close our L2CAP socket cleanly on quit without dropping active audio right before exit.
@@ -180,6 +180,13 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         }
         AirPodsHardwareSwitchController.shared.onPhaseChanged = { [weak self] phase in
             guard let self else { return }
+            // The installer must never kill a process that owns the control channel.
+            let owner = "SequoiaPods.AACPOwnerPID"
+            if phase.isActive || phase.isInFlight || phase == .restoring {
+                UserDefaults.standard.set(ProcessInfo.processInfo.processIdentifier, forKey: owner)
+            } else {
+                UserDefaults.standard.removeObject(forKey: owner)
+            }
             self.aacpSessionPhase = phase
             self.advancedSessionActive = (phase != .inactive && phase != .restoring)
             if phase.isActive {

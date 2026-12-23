@@ -67,10 +67,18 @@ codesign --force --sign - \
 codesign --force --sign - "$APP_BUNDLE"
 
 echo "==> Installing to /Applications/SequoiaPods.app and registering WidgetKit extension..."
-pkill -TERM -f "AirPodsPro3Sequoia" || true
+owner=$(defaults read com.saku.AirPodsPro3Sequoia SequoiaPods.AACPOwnerPID 2>/dev/null || true)
+if [[ -n "$owner" ]] && pgrep -x AirPodsPro3Sequoia | grep -Fxq "$owner"; then
+    echo "Built in dist. Installation deferred while SequoiaPods owns the AirPods control channel."
+    exit 2
+fi
+pkill -TERM -x AirPodsPro3Sequoia || true
 pkill -TERM -f "AirPodsPro3WidgetExtension" || true
 sleep 0.5
-pkill -9 -f "AirPodsPro3Sequoia" || true
+if pgrep -x AirPodsPro3Sequoia >/dev/null; then
+    echo "SequoiaPods is still running. Leaving the installed app intact."
+    exit 2
+fi
 pkill -9 -f "AirPodsPro3WidgetExtension" || true
 sleep 0.5
 rm -rf "/Applications/SequoiaPods.app"

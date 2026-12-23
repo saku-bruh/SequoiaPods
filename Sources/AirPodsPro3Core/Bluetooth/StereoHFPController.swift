@@ -1557,11 +1557,34 @@ public final class StereoHFPController: ObservableObject {
     @Published public private(set) var micAuthStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
     @Published public private(set) var connectedHIDDevices: [String] = []
 
-    @Published public var isEnabled: Bool {
-        didSet {
-            defaults.set(isEnabled, forKey: Keys.isEnabled)
-            if isEnabled != oldValue { handleToggleChanged() }
+    @Published private var stereoRequested: Bool
+    @Published public private(set) var lidClosed = readLidClosed()
+    public var macMicActive: Bool { useMacBookMic && !lidClosed }
+    public var isEnabled: Bool {
+        get { stereoRequested && !macMicActive }
+        set {
+            let before = isEnabled
+            stereoRequested = newValue
+            defaults.set(newValue, forKey: Keys.isEnabled)
+            if before != isEnabled { handleToggleChanged() }
         }
+    }
+
+    private static func readLidClosed() -> Bool {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { return false }
+        defer { IOObjectRelease(root) }
+        return IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, nil, 0)?
+            .takeRetainedValue() as? Bool ?? false
+    }
+
+    private func checkLid() {
+        let closed = Self.readLidClosed()
+        guard closed != lidClosed else { return }
+        let before = isEnabled
+        lidClosed = closed
+        if before != isEnabled { handleToggleChanged() }
+        refreshDevices()
     }
 
     /// Optional Instant Mic (<100 ms startup via zero-stream IOProc). Defaults OFF so SequoiaPods
@@ -1614,6 +1637,47 @@ public final class StereoHFPController: ObservableObject {
         static let pauseOnScreenLock = "SequoiaPods.StereoHFP.pauseOnScreenLock"
         static let deferReleaseWhilePlaying = "SequoiaPods.StereoHFP.deferReleaseWhilePlaying"
         static let preset = "SequoiaPods.StereoHFP.preset"
+    }
+
+    private var previousInput: AudioDeviceID?
+    private var forcedInput: AudioDeviceID?
+    @Published public var useMacBookMic = UserDefaults.standard.bool(forKey: "SequoiaPods.useMacBookMic") {
+        didSet {
+            if oldValue != useMacBookMic && stereoRequested && !lidClosed { handleToggleChanged() }
+            defaults.set(useMacBookMic, forKey: "SequoiaPods.useMacBookMic")
+            refreshDevices()
+        }
+    }
+
+    private func updateMicrophone(_ snapshot: StereoHFPHeadsetSnapshot?) {
+        guard macMicActive || forcedInput != nil else { return }
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        let selector = kAudioHardwarePropertyDefaultInputDevice
+        guard let current = StereoHFPHardware.getUInt32(system, selector: selector) else { return }
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        func select(_ id: AudioDeviceID) -> Bool {
+            var device = id
+            return AudioObjectSetPropertyData(system, &address, 0, nil,
+                UInt32(MemoryLayout<AudioDeviceID>.size), &device) == noErr
+        }
+        guard macMicActive, !targetMacAddress.isEmpty, let snapshot,
+              StereoHFPHardware.getUInt32(system, selector: kAudioHardwarePropertyDefaultOutputDevice) == snapshot.outputDeviceID else {
+            defer { forcedInput = nil; previousInput = nil }
+            if current == forcedInput, let previousInput, StereoHFPHardware.isAlive(previousInput) {
+                _ = select(previousInput)
+            }
+            return
+        }
+        guard let mic = StereoHFPHardware.allDevices().first(where: {
+            StereoHFPHardware.getUInt32($0, selector: kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeBuiltIn &&
+            StereoHFPHardware.isAlive($0) &&
+            StereoHFPHardware.streamCount($0, scope: kAudioObjectPropertyScopeInput) > 0
+        }), current != mic else { return }
+        if select(mic) {
+            previousInput = current
+            forcedInput = mic
+        }
     }
 
     private let defaults = UserDefaults.standard
@@ -1681,7 +1745,7 @@ public final class StereoHFPController: ObservableObject {
 
     private init() {
         self.engine = StereoHFPTransitionEngine(keeper: keeper, volume: volumeGuard)
-        self.isEnabled = (defaults.object(forKey: Keys.isEnabled) as? Bool) ?? false
+        self.stereoRequested = (defaults.object(forKey: Keys.isEnabled) as? Bool) ?? false
         self.prewarmMic = (defaults.object(forKey: Keys.prewarmMic) as? Bool) ?? false
         self.autoEnableOnConnect = (defaults.object(forKey: Keys.autoEnableOnConnect) as? Bool) ?? false
         self.pauseOnSleep = (defaults.object(forKey: Keys.pauseOnSleep) as? Bool) ?? true
@@ -1698,6 +1762,10 @@ public final class StereoHFPController: ObservableObject {
         installSystemListeners()
         installLifecycleObservers()
         startIdleTimer()
+        let lidTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkLid() }
+        }
+        lidTimer.tolerance = 0.25
         refreshDevices()
     }
 
@@ -1810,6 +1878,7 @@ public final class StereoHFPController: ObservableObject {
         discoveryInFlight = false
         lastKnownExternalMicActive = externalMicActive
         applyDiscovery(snapshot)
+        if !discoveryPending { updateMicrophone(snapshot) }
         if discoveryPending {
             discoveryPending = false
             refreshDevices()
@@ -1872,7 +1941,7 @@ public final class StereoHFPController: ObservableObject {
             }
         }
 
-        if autoEnableOnConnect && !isEnabled, let snapshot, snapshot.canUseStereoHFP, newlyConnected {
+        if autoEnableOnConnect && !macMicActive && !isEnabled, let snapshot, snapshot.canUseStereoHFP, newlyConnected {
             isEnabled = true
             return
         }

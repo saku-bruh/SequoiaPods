@@ -436,6 +436,10 @@ public final class LowLatencyGameModeController: ObservableObject {
         didSet {
             defaults.set(isEnabled, forKey: Keys.isEnabled)
             if oldValue != isEnabled {
+                if isEnabled && StereoHFPController.shared.macMicActive {
+                    // A later explicit Low Latency choice supersedes paused stereo.
+                    StereoHFPController.shared.isEnabled = false
+                }
                 handleToggleChanged()
             }
         }
