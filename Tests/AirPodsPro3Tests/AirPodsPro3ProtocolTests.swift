@@ -44,6 +44,55 @@ struct AirPodsPro3ProtocolRunner {
         check(aaUpdates[0].macAddress == "F8:1E:49:B0:31:96" && aaUpdates[0].isLeft && aaUpdates[0].level == 57, "Must parse Primary/Left 57%")
         check(aaUpdates[1].macAddress == "F8:1E:49:B0:31:96" && !aaUpdates[1].isLeft && aaUpdates[1].level == 55, "Must parse Secondary/Right 55%")
 
+        // Verify SCO → A2DP universal playback recovery gating
+        let sco = StereoHFPAudioProfile.sco.rawValue
+        let a2dp = StereoHFPAudioProfile.a2dp.rawValue
+        check(
+            MediaRemotePlaybackRecovery.shouldTriggerRecovery(
+                previousProfileRaw: sco, newProfileRaw: a2dp,
+                previousInputRunning: false, newInputRunning: false,
+                isAirPodsDefaultOutput: true, isStereoCallTransitioning: false,
+                isExternalMicActive: false, secondsSinceLastRecovery: 10.0
+            ),
+            "Must recover playback on SCO→A2DP exit"
+        )
+        check(
+            MediaRemotePlaybackRecovery.shouldTriggerRecovery(
+                previousProfileRaw: a2dp, newProfileRaw: a2dp,
+                previousInputRunning: true, newInputRunning: false,
+                isAirPodsDefaultOutput: true, isStereoCallTransitioning: false,
+                isExternalMicActive: false, secondsSinceLastRecovery: 10.0
+            ),
+            "Must recover playback when mic session ends on A2DP"
+        )
+        check(
+            !MediaRemotePlaybackRecovery.shouldTriggerRecovery(
+                previousProfileRaw: a2dp, newProfileRaw: a2dp,
+                previousInputRunning: false, newInputRunning: false,
+                isAirPodsDefaultOutput: true, isStereoCallTransitioning: false,
+                isExternalMicActive: false, secondsSinceLastRecovery: 10.0
+            ),
+            "Must not recover when staying idle on A2DP"
+        )
+        check(
+            !MediaRemotePlaybackRecovery.shouldTriggerRecovery(
+                previousProfileRaw: sco, newProfileRaw: a2dp,
+                previousInputRunning: true, newInputRunning: false,
+                isAirPodsDefaultOutput: true, isStereoCallTransitioning: false,
+                isExternalMicActive: true, secondsSinceLastRecovery: 10.0
+            ),
+            "Must not recover while another mic session is active"
+        )
+        check(
+            !MediaRemotePlaybackRecovery.shouldTriggerRecovery(
+                previousProfileRaw: sco, newProfileRaw: a2dp,
+                previousInputRunning: false, newInputRunning: false,
+                isAirPodsDefaultOutput: true, isStereoCallTransitioning: false,
+                isExternalMicActive: false, secondsSinceLastRecovery: 1.0
+            ),
+            "Must respect 3s recovery cooldown"
+        )
+
         // 1. Test Real AirPods Pro 3 (`0x2027`) BLE Packet Pair when Left is in Ear (`0x33` & `0x53`)
         let pktLeftPrimary = Data([
             0x4C, 0x00, 0x07, 0x19, 0x01, 0x27, 0x20, 0x33,

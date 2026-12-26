@@ -433,6 +433,20 @@ public struct MenuBarPopoverView: View {
                                 .padding(.horizontal, 5.5)
                                 .padding(.vertical, 1)
                                 .background(Capsule().fill(Color(nsColor: .systemGreen).opacity(0.16)))
+                        } else if stereoHFP.macMicActive {
+                            Text("Off (Mac Mic)")
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        } else if !stereoHFP.isEnabled {
+                            Text("Needs Stereo")
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(Color(nsColor: .systemOrange))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color(nsColor: .systemOrange).opacity(0.16)))
                         } else {
                             Text("Standby")
                                 .font(.system(size: 9, weight: .medium))

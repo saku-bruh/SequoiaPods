@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run protocol & controller tests
+        run: swift run AirPodsPro3Tests
+
+      - name: Build release binary
+        run: swift build -c release

@@ -7,6 +7,7 @@ import AudioToolbox
 import AVFoundation
 import CoreAudio
 import CoreGraphics
+import Darwin
 import Foundation
 import IOKit
 import IOKit.hid
@@ -232,6 +233,79 @@ public enum StereoHFPIdlePauseMode: String, Sendable {
     case off
     case userActivity
     case micActivity
+}
+
+// MARK: - Universal Now Playing Recovery (SCO → A2DP Stalls Across All Apps)
+
+/// Works around macOS CoreAudio's `BTAudioXpcConnection::SendStartMsg null values` bug
+/// when an AirPods microphone session exits (`tsco` → `tacl`), which leaves Apple Music,
+/// Spotify, browsers, and other Now Playing apps stuck in `playing` with silent output
+/// until paused and resumed. Uses `MediaRemote` (no per-app Automation prompts).
+public enum MediaRemotePlaybackRecovery {
+    private static let kMRPlay: UInt32 = 0
+    private static let kMRPause: UInt32 = 1
+
+    private static let handle: UnsafeMutableRawPointer? = {
+        dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY)
+    }()
+
+    private typealias GetIsPlayingFn = @convention(c) (DispatchQueue, @escaping @convention(block) (Bool) -> Void) -> Void
+    private typealias SendCommandFn = @convention(c) (UInt32, CFDictionary?) -> Bool
+
+    private static let getIsPlayingFn: GetIsPlayingFn? = {
+        guard let handle, let sym = dlsym(handle, "MRMediaRemoteGetNowPlayingApplicationIsPlaying") else { return nil }
+        return unsafeBitCast(sym, to: GetIsPlayingFn.self)
+    }()
+
+    private static let sendCommandFn: SendCommandFn? = {
+        guard let handle, let sym = dlsym(handle, "MRMediaRemoteSendCommand") else { return nil }
+        return unsafeBitCast(sym, to: SendCommandFn.self)
+    }()
+
+    public static func shouldTriggerRecovery(
+        previousProfileRaw: UInt32?,
+        newProfileRaw: UInt32?,
+        previousInputRunning: Bool,
+        newInputRunning: Bool,
+        isAirPodsDefaultOutput: Bool,
+        isStereoCallTransitioning: Bool,
+        isExternalMicActive: Bool,
+        secondsSinceLastRecovery: TimeInterval
+    ) -> Bool {
+        guard isAirPodsDefaultOutput,
+              !isStereoCallTransitioning,
+              !isExternalMicActive,
+              secondsSinceLastRecovery >= 3.0 else {
+            return false
+        }
+        let leftSCO = (previousProfileRaw == StereoHFPAudioProfile.sco.rawValue)
+            && (newProfileRaw == StereoHFPAudioProfile.a2dp.rawValue)
+        let micEndedOnA2DP = previousInputRunning && !newInputRunning
+            && (newProfileRaw == StereoHFPAudioProfile.a2dp.rawValue)
+        return leftSCO || micEndedOnA2DP
+    }
+
+    public static func queryIsNowPlaying(completion: @escaping @Sendable (Bool) -> Void) {
+        guard let getIsPlayingFn else {
+            completion(false)
+            return
+        }
+        getIsPlayingFn(DispatchQueue.main) { playing in
+            completion(playing)
+        }
+    }
+
+    @discardableResult
+    public static func sendPause() -> Bool {
+        guard let sendCommandFn else { return false }
+        return sendCommandFn(kMRPause, nil)
+    }
+
+    @discardableResult
+    public static func sendPlay() -> Bool {
+        guard let sendCommandFn else { return false }
+        return sendCommandFn(kMRPlay, nil)
+    }
 }
 
 // MARK: - Bluetooth HID Blocker Detection (IORegistry, Zero Extra Permissions)
@@ -1723,6 +1797,11 @@ public final class StereoHFPController: ObservableObject {
     private var lastExternalMicActivityDate = Date()
     private var pendingMicIdleRelease = false
     private var lastKnownExternalMicActive = false
+    private var lastObservedProfileRaw: UInt32?
+    private var lastObservedInputRunning = false
+    private var lastPlaybackRecoveryUptime: TimeInterval = -.infinity
+    private var playbackRecoveryWorkItem: DispatchWorkItem?
+    private var playbackResumeWorkItem: DispatchWorkItem?
     private var briefBounceInFlight = false
 
     private var hidFetchInFlight = false
@@ -1919,6 +1998,7 @@ public final class StereoHFPController: ObservableObject {
         }
 
         handleHIDBlocking(snapshot)
+        observeProfileTransitionForPlaybackRecovery(snapshot)
 
         if idlePauseMode == .micActivity && isEnabled {
             if let snapshot, snapshot.canUseStereoHFP, newlyConnected {
@@ -2029,6 +2109,104 @@ public final class StereoHFPController: ObservableObject {
 
         recoverFromLowStereoIfNeeded(snapshot)
         recomputeState()
+    }
+
+    private func observeProfileTransitionForPlaybackRecovery(_ snapshot: StereoHFPHeadsetSnapshot?) {
+        guard let snapshot else {
+            playbackRecoveryWorkItem?.cancel()
+            playbackRecoveryWorkItem = nil
+            playbackResumeWorkItem?.cancel()
+            playbackResumeWorkItem = nil
+            lastObservedProfileRaw = nil
+            lastObservedInputRunning = false
+            return
+        }
+
+        let prevProfile = lastObservedProfileRaw
+        let prevInput = lastObservedInputRunning
+        lastObservedProfileRaw = snapshot.currentProfileRaw
+        lastObservedInputRunning = snapshot.isInputRunning
+
+        // Cancel any pending recovery if a new mic session starts.
+        if snapshot.currentProfileRaw == StereoHFPAudioProfile.sco.rawValue || snapshot.isInputRunning {
+            playbackRecoveryWorkItem?.cancel()
+            playbackRecoveryWorkItem = nil
+            playbackResumeWorkItem?.cancel()
+            playbackResumeWorkItem = nil
+            return
+        }
+
+        let defaultOutputID = StereoHFPHardware.getUInt32(
+            AudioObjectID(kAudioObjectSystemObject),
+            selector: kAudioHardwarePropertyDefaultOutputDevice
+        )
+        let isDefaultOutput = (defaultOutputID == snapshot.outputDeviceID)
+        let externalMic = StereoHFPHardware.isExternalMicActive(excludingPID: getpid())
+        let now = ProcessInfo.processInfo.systemUptime
+
+        guard MediaRemotePlaybackRecovery.shouldTriggerRecovery(
+            previousProfileRaw: prevProfile,
+            newProfileRaw: snapshot.currentProfileRaw,
+            previousInputRunning: prevInput,
+            newInputRunning: snapshot.isInputRunning,
+            isAirPodsDefaultOutput: isDefaultOutput,
+            isStereoCallTransitioning: engageInFlight || briefBounceInFlight,
+            isExternalMicActive: externalMic,
+            secondsSinceLastRecovery: now - lastPlaybackRecoveryUptime
+        ) else {
+            return
+        }
+
+        playbackRecoveryWorkItem?.cancel()
+        let expectedOutputID = snapshot.outputDeviceID
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.playbackRecoveryWorkItem = nil
+            guard !self.engageInFlight,
+                  !self.briefBounceInFlight,
+                  StereoHFPHardware.isAlive(expectedOutputID),
+                  StereoHFPHardware.currentProfile(expectedOutputID) == StereoHFPAudioProfile.a2dp.rawValue,
+                  StereoHFPHardware.getUInt32(
+                      AudioObjectID(kAudioObjectSystemObject),
+                      selector: kAudioHardwarePropertyDefaultOutputDevice
+                  ) == expectedOutputID,
+                  !StereoHFPHardware.isExternalMicActive(excludingPID: getpid()) else {
+                return
+            }
+
+            MediaRemotePlaybackRecovery.queryIsNowPlaying { [weak self] isPlaying in
+                guard isPlaying else { return }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let fireTime = ProcessInfo.processInfo.systemUptime
+                    guard fireTime - self.lastPlaybackRecoveryUptime >= 3.0,
+                          !self.engageInFlight,
+                          !self.briefBounceInFlight,
+                          !StereoHFPHardware.isExternalMicActive(excludingPID: getpid()) else {
+                        return
+                    }
+                    self.lastPlaybackRecoveryUptime = fireTime
+                    NSLog("SequoiaPods StereoHFP: recovering stalled playback after SCO→A2DP via MediaRemote pause/play")
+                    guard MediaRemotePlaybackRecovery.sendPause() else { return }
+                    self.playbackResumeWorkItem?.cancel()
+                    let resume = DispatchWorkItem { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.playbackResumeWorkItem = nil
+                            guard StereoHFPHardware.isAlive(expectedOutputID),
+                                  !StereoHFPHardware.isExternalMicActive(excludingPID: getpid()) else {
+                                return
+                            }
+                            _ = MediaRemotePlaybackRecovery.sendPlay()
+                        }
+                    }
+                    self.playbackResumeWorkItem = resume
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: resume)
+                }
+            }
+        }
+        playbackRecoveryWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: work)
     }
 
     private func handleToggleChanged() {
