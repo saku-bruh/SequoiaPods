@@ -93,6 +93,56 @@ struct AirPodsPro3ProtocolRunner {
             "Must respect 3s recovery cooldown"
         )
 
+        // Verify 1:1 native AACP auto-pause/resume on ear removal (both-bud & single-bud-with-case)
+        check(
+            AirPodsPro3BluetoothManager.earRemovalPlaybackAction(enabled: true, prevInEarCount: 2, nowInEarCount: 1, nowInCaseCount: 0, didAutoPause: false) == .pause,
+            "Must pause when removing one of two buds"
+        )
+        check(
+            AirPodsPro3BluetoothManager.earRemovalPlaybackAction(enabled: true, prevInEarCount: 2, nowInEarCount: 0, nowInCaseCount: 2, didAutoPause: false) == .pause,
+            "Must pause when docking both buds"
+        )
+        check(
+            AirPodsPro3BluetoothManager.earRemovalPlaybackAction(enabled: true, prevInEarCount: 1, nowInEarCount: 0, nowInCaseCount: 1, didAutoPause: false) == .pause,
+            "Must pause when removing the only worn bud"
+        )
+        check(
+            AirPodsPro3BluetoothManager.earRemovalPlaybackAction(enabled: true, prevInEarCount: 1, nowInEarCount: 1, nowInCaseCount: 0, didAutoPause: false) == .none,
+            "Must not pause when taking second bud out of case while wearing one"
+        )
+        check(
+            AirPodsPro3BluetoothManager.earRemovalPlaybackAction(enabled: true, prevInEarCount: 1, nowInEarCount: 2, nowInCaseCount: 0, didAutoPause: true) == .resume,
+            "Must resume when returning second bud to ear after auto-pause"
+        )
+        check(
+            AirPodsPro3BluetoothManager.earRemovalPlaybackAction(enabled: true, prevInEarCount: 1, nowInEarCount: 1, nowInCaseCount: 1, didAutoPause: true) == .resume,
+            "Must resume in single-bud mode when removed bud is placed in case"
+        )
+        check(
+            AirPodsPro3BluetoothManager.earRemovalPlaybackAction(enabled: true, prevInEarCount: 0, nowInEarCount: 1, nowInCaseCount: 1, didAutoPause: true) == .resume,
+            "Must resume when putting one bud in ear while the other stays in case"
+        )
+        check(
+            AirPodsPro3BluetoothManager.earRemovalPlaybackAction(enabled: true, prevInEarCount: 1, nowInEarCount: 2, nowInCaseCount: 0, didAutoPause: false) == .none,
+            "Must not resume when user had manually paused"
+        )
+        check(
+            AirPodsPro3BluetoothManager.earRemovalPlaybackAction(enabled: false, prevInEarCount: 2, nowInEarCount: 1, nowInCaseCount: 0, didAutoPause: false) == .none,
+            "Must do nothing when toggle is disabled"
+        )
+        check(
+            AirPodsPro3BluetoothManager.shouldAutoPause(activeBundleIDs: ["com.apple.Music"], knownPlayerIsPlaying: ["com.apple.Music": true]),
+            "Must pause when Music is known playing"
+        )
+        check(
+            !AirPodsPro3BluetoothManager.shouldAutoPause(activeBundleIDs: ["com.apple.Music"], knownPlayerIsPlaying: ["com.apple.Music": false]),
+            "Must not pause when Music is known paused even if isRunningOutput stays 1"
+        )
+        check(
+            AirPodsPro3BluetoothManager.shouldAutoPause(activeBundleIDs: ["com.apple.Safari"], knownPlayerIsPlaying: ["com.apple.Music": false]),
+            "Must still pause unknown media apps like browsers"
+        )
+
         // 1. Test Real AirPods Pro 3 (`0x2027`) BLE Packet Pair when Left is in Ear (`0x33` & `0x53`)
         let pktLeftPrimary = Data([
             0x4C, 0x00, 0x07, 0x19, 0x01, 0x27, 0x20, 0x33,

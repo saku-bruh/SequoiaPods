@@ -330,6 +330,30 @@ public struct MenuBarPopoverView: View {
                 Divider()
                     .padding(.vertical, 8)
 
+                // Auto-Pause on Ear Removal (AACP 0x06) — mirrors native ear-removal pause/resume while AACP is active.
+                HStack(spacing: 6) {
+                    Text("Auto-Pause on Ear Removal")
+                        .font(.system(size: 12))
+                        .lineLimit(1)
+                    if !manager.aacpSessionPhase.isActive {
+                        Text("AACP")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    }
+                    Spacer(minLength: 4)
+                    Toggle("", isOn: $manager.autoPauseOnEarRemoval)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                }
+                .help("Pauses playback when you remove an AirPod and resumes when you put it back in while Adaptive Audio (AACP) is active. macOS handles this natively when AACP is off.")
+
+                Divider()
+                    .padding(.vertical, 8)
+
                 // Optimized Charge Limit (80% DEOC, AACP 0x3B) — battery; auto-starts zero-drop AACP if toggled while off.
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {

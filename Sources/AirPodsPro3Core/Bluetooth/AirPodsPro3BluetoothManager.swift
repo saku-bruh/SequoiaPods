@@ -49,6 +49,16 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     @Published public private(set) var aacpSessionPhase: AACPSessionPhase = .inactive
     @Published public private(set) var aacpTrafficSummary: String = ""
     @Published public private(set) var heartRateErrorStatus: String? = nil
+    @Published public var autoPauseOnEarRemoval: Bool = (UserDefaults.standard.object(forKey: "SequoiaPods.autoPauseOnEarRemoval") as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(autoPauseOnEarRemoval, forKey: "SequoiaPods.autoPauseOnEarRemoval")
+            if !autoPauseOnEarRemoval { didAutoPauseForEarRemoval = false }
+        }
+    }
+    private var didAutoPauseForEarRemoval = false
+    private var lastAACPInEarCount: Int? = nil
+    private var knownPlayerIsPlaying: [String: Bool] = [:]
+    private var mediaStateObservers: [NSObjectProtocol] = []
 
     // Bluetooth & Sensor Handles
     private var aacpChannel: IOBluetoothL2CAPChannel?
@@ -192,6 +202,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             self.aacpSessionPhase = phase
             self.advancedSessionActive = (phase != .inactive && phase != .restoring)
             if phase.isActive {
+                if self.state.oneBudANCEnabled {
+                    self.sendAACPFrame(AACPPacketBuilder.setOneBudANC(enabled: true), summary: "Sync One-Bud ANC (0x1B = 1)")
+                }
                 if let pendingCA = self.pendingConversationalAwareness {
                     self.pendingConversationalAwareness = nil
                     self.setConversationalAwareness(pendingCA)
@@ -282,6 +295,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
         // 5. Subscribe to bluetoothd's iCloud-decrypted 0x2029 (Closed U2 Case) & 0x2027 BLE logs
         startBluetoothdMagicPairingLogStream()
+
+        // 6. Observe Music & Spotify distributed playback-state notifications (zero entitlements/prompts)
+        installMediaPlaybackStateObservers()
     }
 
     private func registerPowerSourceNotifications() {
@@ -418,6 +434,105 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             SpatialAudioController.shared.refresh()
             self.connectionStatusDescription = self.state.placementSummary
             self.persistAndReloadWidgets()
+        }
+    }
+
+    public enum EarRemovalPlaybackAction: Equatable, Sendable {
+        case none, pause, resume
+    }
+
+    public nonisolated static func earRemovalPlaybackAction(
+        enabled: Bool,
+        prevInEarCount: Int,
+        nowInEarCount: Int,
+        nowInCaseCount: Int,
+        didAutoPause: Bool
+    ) -> EarRemovalPlaybackAction {
+        guard enabled else { return .none }
+        // Pause whenever a bud leaves your ear (2→1, 2→0, or 1→0).
+        // Taking the second bud out of the case while wearing one (1→1) never pauses.
+        if nowInEarCount < prevInEarCount { return .pause }
+        // Resume only if SequoiaPods performed the pause AND either both buds are back in ear
+        // or one bud is in ear while the other is docked in the case (1:1 non-AACP behavior).
+        if didAutoPause && (nowInEarCount == 2 || (nowInEarCount == 1 && nowInCaseCount == 1)) {
+            return .resume
+        }
+        return .none
+    }
+
+    public nonisolated static func shouldAutoPause(
+        activeBundleIDs: Set<String>,
+        knownPlayerIsPlaying: [String: Bool],
+        ignoredHelperBundleIDs: Set<String> = ["com.t3tools.t3code.helper"]
+    ) -> Bool {
+        let candidates = activeBundleIDs.subtracting(ignoredHelperBundleIDs)
+        guard !candidates.isEmpty else { return false }
+        // If any candidate is explicitly known to be playing, pause immediately.
+        for bid in candidates where knownPlayerIsPlaying[bid] == true {
+            return true
+        }
+        // Otherwise, pause if there is any candidate whose player state isn't known to be paused
+        // (covers browsers, VLC, Podcasts, etc.).
+        return candidates.contains { knownPlayerIsPlaying[$0] != false }
+    }
+
+    private func installMediaPlaybackStateObservers() {
+        guard mediaStateObservers.isEmpty else { return }
+        let dnc = DistributedNotificationCenter.default()
+        let mappings: [(NSNotification.Name, String)] = [
+            (NSNotification.Name("com.apple.Music.playerInfo"), "com.apple.Music"),
+            (NSNotification.Name("com.spotify.client.PlaybackStateChanged"), "com.spotify.client")
+        ]
+        for (name, bundleID) in mappings {
+            let obs = dnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let rawState = (note.userInfo?["Player State"] as? String)?.lowercased()
+                guard let rawState else { return }
+                let isPlaying = (rawState == "playing")
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.knownPlayerIsPlaying[bundleID] = isPlaying
+                    // If the user manually resumed while we thought we were auto-paused, clear the flag.
+                    if isPlaying && self.didAutoPauseForEarRemoval {
+                        self.didAutoPauseForEarRemoval = false
+                    }
+                }
+            }
+            mediaStateObservers.append(obs)
+        }
+    }
+
+    private func handleAACPEarDetectionPlayback(nowInEarCount: Int, nowInCaseCount: Int) {
+        let prevInEarCount = lastAACPInEarCount ?? nowInEarCount
+        lastAACPInEarCount = nowInEarCount
+        let action = Self.earRemovalPlaybackAction(
+            enabled: autoPauseOnEarRemoval && aacpSessionPhase.isActive,
+            prevInEarCount: prevInEarCount,
+            nowInEarCount: nowInEarCount,
+            nowInCaseCount: nowInCaseCount,
+            didAutoPause: didAutoPauseForEarRemoval
+        )
+        NSLog("SequoiaPods EarPause: prevInEar=%d nowInEar=%d nowInCase=%d aacpActive=%d enabled=%d didPause=%d action=%@",
+              prevInEarCount, nowInEarCount, nowInCaseCount, aacpSessionPhase.isActive ? 1 : 0,
+              autoPauseOnEarRemoval ? 1 : 0, didAutoPauseForEarRemoval ? 1 : 0, String(describing: action))
+        switch action {
+        case .none:
+            return
+        case .pause:
+            let activeProcs = MediaRemotePlaybackRecovery.activeOutputBundleIDs()
+            guard Self.shouldAutoPause(activeBundleIDs: activeProcs, knownPlayerIsPlaying: knownPlayerIsPlaying) else {
+                NSLog("SequoiaPods EarPause: skipping pause (active=%@ known=%@)",
+                      activeProcs.sorted().joined(separator: ","), String(describing: knownPlayerIsPlaying))
+                return
+            }
+            let ok = MediaRemotePlaybackRecovery.sendPause()
+            NSLog("SequoiaPods EarPause: sendPause=%d active=%@", ok ? 1 : 0, activeProcs.sorted().joined(separator: ","))
+            if ok {
+                didAutoPauseForEarRemoval = true
+            }
+        case .resume:
+            didAutoPauseForEarRemoval = false
+            let ok = MediaRemotePlaybackRecovery.sendPlay()
+            NSLog("SequoiaPods EarPause: sendPlay=%d", ok ? 1 : 0)
         }
     }
 
@@ -1008,6 +1123,8 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         state.heartRateMonitoringEnabled = false
         state.latestHeartRate = nil
         advancedSessionActive = false
+        didAutoPauseForEarRemoval = false
+        lastAACPInEarCount = nil
         hasReceivedLiveL2CAPBattery = false
         if !reconnect || !resetLink {
             aacpSessionPhase = .inactive
@@ -1417,6 +1534,13 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             if !state.isLeftInEar && !state.isRightInEar {
                 state.latestHeartRate = nil
             }
+            let nowInEarCount = (state.isLeftInEar ? 1 : 0) + (state.isRightInEar ? 1 : 0)
+            let nowInCaseCount = (state.isLeftInCase ? 1 : 0) + (state.isRightInCase ? 1 : 0)
+            let onlyOneBudInEar = (nowInEarCount == 1)
+            if onlyOneBudInEar && state.oneBudANCEnabled && aacpSessionPhase.isActive {
+                sendAACPFrame(AACPPacketBuilder.setOneBudANC(enabled: true), summary: "Keep One-Bud ANC (0x1B = 1)")
+            }
+            handleAACPEarDetectionPlayback(nowInEarCount: nowInEarCount, nowInCaseCount: nowInCaseCount)
             connectionStatusDescription = state.placementSummary
             persistAndReloadWidgets()
 
@@ -1711,25 +1835,33 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             state.leftBattery = decoded.leftBattery
             state.isLeftCharging = decoded.isLeftCharging
             state.isLeftPausedAt80 = decoded.isLeftPausedAt80
-            state.isLeftInCase = decoded.isLeftInCase
-            state.isLeftInEar = decoded.isLeftInCase ? false : decoded.isLeftInEar
+            if !aacpSessionPhase.isActive {
+                state.isLeftInCase = decoded.isLeftInCase
+                state.isLeftInEar = decoded.isLeftInCase ? false : decoded.isLeftInEar
+            }
             SharedBatteryStore.shared.saveLastBudBattery(left: decoded.leftBattery)
         } else if decoded.isCaseOnlyBeacon && decoded.leftBattery < 0 {
             state.isLeftCharging = false
             state.isLeftPausedAt80 = false
-            state.isLeftInCase = false
+            if !aacpSessionPhase.isActive {
+                state.isLeftInCase = false
+            }
         }
         if (0...100).contains(decoded.rightBattery) {
             state.rightBattery = decoded.rightBattery
             state.isRightCharging = decoded.isRightCharging
             state.isRightPausedAt80 = decoded.isRightPausedAt80
-            state.isRightInCase = decoded.isRightInCase
-            state.isRightInEar = decoded.isRightInCase ? false : decoded.isRightInEar
+            if !aacpSessionPhase.isActive {
+                state.isRightInCase = decoded.isRightInCase
+                state.isRightInEar = decoded.isRightInCase ? false : decoded.isRightInEar
+            }
             SharedBatteryStore.shared.saveLastBudBattery(right: decoded.rightBattery)
         } else if decoded.isCaseOnlyBeacon && decoded.rightBattery < 0 {
             state.isRightCharging = false
             state.isRightPausedAt80 = false
-            state.isRightInCase = false
+            if !aacpSessionPhase.isActive {
+                state.isRightInCase = false
+            }
         }
         connectionStatusDescription = state.placementSummary
         if state != before {

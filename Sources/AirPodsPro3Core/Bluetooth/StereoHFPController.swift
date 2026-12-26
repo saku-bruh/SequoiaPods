@@ -246,7 +246,17 @@ public enum MediaRemotePlaybackRecovery {
     private static let kMRPause: UInt32 = 1
 
     private static let handle: UnsafeMutableRawPointer? = {
-        dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY)
+        guard let h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY) else {
+            return nil
+        }
+        // Register once so mediaremoted pushes live Now Playing state to this process
+        // instead of returning a stale cached false on the first query.
+        if let sym = dlsym(h, "MRMediaRemoteRegisterForNowPlayingNotifications") {
+            typealias RegisterFn = @convention(c) (DispatchQueue) -> Void
+            let register = unsafeBitCast(sym, to: RegisterFn.self)
+            register(DispatchQueue.main)
+        }
+        return h
     }()
 
     private typealias GetIsPlayingFn = @convention(c) (DispatchQueue, @escaping @convention(block) (Bool) -> Void) -> Void
@@ -285,7 +295,43 @@ public enum MediaRemotePlaybackRecovery {
         return leftSCO || micEndedOnA2DP
     }
 
+    /// Returns bundle IDs of processes actively outputting audio via CoreAudio's public
+    /// `kAudioHardwarePropertyProcessObjectList`. Unlike `MRMediaRemoteGetNowPlayingApplicationIsPlaying`
+    /// (which macOS 15.4+ returns as `false` for third-party ad-hoc signed apps), this works
+    /// reliably across all apps (Apple Music, Spotify, browsers, Podcasts, VLC, etc.).
+    public static func activeOutputBundleIDs(excludingBundleIDs: Set<String> = ["com.saku.AirPodsPro3Sequoia"]) -> Set<String> {
+        var listAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &size) == noErr,
+              size > 0 else { return [] }
+        var procs = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &size, &procs) == noErr else {
+            return []
+        }
+
+        var active: Set<String> = []
+        for p in procs where p != 0 {
+            guard StereoHFPHardware.getUInt32(p, selector: kAudioProcessPropertyIsRunningOutput) == 1 else { continue }
+            if let bid = StereoHFPHardware.getCFString(p, selector: kAudioProcessPropertyBundleID), !bid.isEmpty {
+                if !excludingBundleIDs.contains(bid) {
+                    active.insert(bid)
+                }
+            }
+        }
+        return active
+    }
+
     public static func queryIsNowPlaying(completion: @escaping @Sendable (Bool) -> Void) {
+        // Prefer public CoreAudio active-output check because macOS 15.4+ blocks third-party
+        // ad-hoc signed apps from reading MRMediaRemoteGetNowPlayingApplicationIsPlaying.
+        if !activeOutputBundleIDs().isEmpty {
+            completion(true)
+            return
+        }
         guard let getIsPlayingFn else {
             completion(false)
             return
