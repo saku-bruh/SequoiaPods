@@ -66,6 +66,11 @@ codesign --force --sign - \
 
 codesign --force --sign - "$APP_BUNDLE"
 
+if [[ "${1:-}" == "--no-install" ]]; then
+    echo "Built $APP_BUNDLE"
+    exit 0
+fi
+
 echo "==> Installing to /Applications/SequoiaPods.app and registering WidgetKit extension..."
 owner=$(defaults read com.saku.AirPodsPro3Sequoia SequoiaPods.AACPOwnerPID 2>/dev/null || true)
 if [[ -n "$owner" ]] && pgrep -x AirPodsPro3Sequoia | grep -Fxq "$owner"; then
