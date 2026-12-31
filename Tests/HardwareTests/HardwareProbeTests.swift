@@ -126,3 +126,18 @@ func slowSystemServiceDoesNotBlockMainActorOrAccumulateWork() async throws {
     let next = writes.take()
     #expect(next == .init(device: 8, level: 0.5))
 }
+
+@Test func volumeOnlyMatchesTheConnectedAirPodsOutput() {
+    let matches = SystemVolumeObserver.matchesOutput
+    let address = "AA:BB:CC:DD:EE:FF"
+    let output = "aa-bb-cc-dd-ee-ff:output"
+    #expect(matches(output, address))
+    #expect(matches(address + ":output", address))
+    #expect(!matches(output, nil))
+    #expect(!matches(output, ""))
+    #expect(!matches(nil, address))
+    #expect(!matches("BuiltInSpeakerDevice", address))
+    #expect(!matches("USB Headphones", address))
+    #expect(!matches("11-22-33-44-55-66:output", address))
+    #expect(!matches(address + ":input", address))
+}

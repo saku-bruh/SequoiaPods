@@ -76,7 +76,8 @@ public struct MenuBarPopoverView: View {
             }
 
             // 1. Sound (Volume)
-            SequoiaVolumeSlider()
+            SequoiaVolumeSlider(airPodsAddress: manager.state.isConnected && !manager.routedElsewhere
+                && manager.aacpSessionPhase != .restoring ? manager.state.macAddress : nil)
 
             // 2. Spatial Audio (Dolby Atmos / Multichannel & Spatialize Stereo: Off / Fixed / Head Tracked)
             // Controlled natively via CoreAudio HAL (BTAudioHALPlugin) — zero AACP takeover, works alongside Handoff.
@@ -1976,7 +1977,11 @@ public struct SequoiaVolumeSlider: View {
     @State private var displayedVolume: Double = SystemVolumeObserver.shared.effectiveVolume
     @State private var dragging = false
 
-    public init() {}
+    private let airPodsAddress: String?
+
+    public init(airPodsAddress: String?) {
+        self.airPodsAddress = airPodsAddress
+    }
 
     private var speakerSymbol: String {
         switch displayedVolume {
@@ -2009,6 +2014,7 @@ public struct SequoiaVolumeSlider: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { g in
+                            guard volumeObserver.canAdjustVolume else { return }
                             let raw = min(1, max(0, Double(g.location.x / max(w, 1))))
                             let next = raw <= 0.005 ? 0.0 : (raw >= 0.995 ? 1.0 : raw)
                             dragging = true
@@ -2028,13 +2034,19 @@ public struct SequoiaVolumeSlider: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color.primary.opacity(0.05))
         )
-        .onAppear {
-            volumeObserver.refresh()
-            displayedVolume = volumeObserver.effectiveVolume
+        .disabled(!volumeObserver.canAdjustVolume)
+        .opacity(volumeObserver.canAdjustVolume ? 1 : 0.5)
+        .help(volumeObserver.canAdjustVolume ? "Adjust AirPods volume" : "Select your AirPods as the sound output to adjust volume.")
+        .onChange(of: airPodsAddress, initial: true) { _, address in
+            volumeObserver.configure(airPodsAddress: address)
+        }
+        .onChange(of: volumeObserver.canAdjustVolume, initial: true) { _, enabled in
+            dragging = false
+            displayedVolume = enabled ? volumeObserver.effectiveVolume : 0
         }
         // Real-time CoreAudio listener: animate hardware volume keys & Control Center changes smoothly & snappily.
         .onChange(of: volumeObserver.effectiveVolume) { _, newValue in
-            guard !dragging else { return }
+            guard volumeObserver.canAdjustVolume, !dragging else { return }
             withAnimation(.interpolatingSpring(stiffness: 420, damping: 34)) {
                 displayedVolume = newValue
             }

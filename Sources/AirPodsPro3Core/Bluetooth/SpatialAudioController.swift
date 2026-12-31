@@ -936,29 +936,60 @@ public final class SystemVolumeObserver: ObservableObject {
         isMuted ? 0.0 : volume
     }
 
+    @Published public private(set) var canAdjustVolume = false
+    private var targetAddress: String?
+    private var routeRevision = 0
     private var observedDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var defaultDeviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var volumeListenerBlock: AudioObjectPropertyListenerBlock?
 
     private init() {
         installDefaultOutputListener()
-        refresh()
     }
 
     private let probe = HardwareProbe("volume")
     private var writes = VolumeWriteBuffer()
     private var writing = false
 
-    public func refresh() {
+    nonisolated static func matchesOutput(uid: String?, address: String?) -> Bool {
+        guard let uid, let address, !address.isEmpty else { return false }
+        return PlaybackRoute.normalize(uid) == PlaybackRoute.normalize(address) + ":output"
+    }
+
+    public func configure(airPodsAddress: String?) {
+        if targetAddress != airPodsAddress {
+            targetAddress = airPodsAddress
+            invalidateRoute()
+        }
+        refresh()
+    }
+
+    private func invalidateRoute() {
+        routeRevision += 1
+        canAdjustVolume = false
+        writes = VolumeWriteBuffer()
+        removeVolumeListeners()
+    }
+
+    private func refresh() {
         // The last write always requests a fresh reading, including route changes.
-        guard !writing else { return }
-        probe.read({ () -> (AudioDeviceID, Float32?, Bool)? in
-            guard let id = self.currentDefaultOutputDeviceID() else { return nil }
-            return (id, self.readVolume(deviceID: id), self.readMute(deviceID: id))
+        guard !writing, let address = targetAddress, !address.isEmpty else { return }
+        let revision = routeRevision
+        probe.read({ () -> (AudioDeviceID, Float32, Bool)? in
+            guard let id = self.currentDefaultOutputDeviceID(),
+                  Self.matchesOutput(uid: StereoHFPHardware.getCFString(id, selector: kAudioDevicePropertyDeviceUID),
+                                     address: address),
+                  let volume = self.readVolume(deviceID: id) else { return nil }
+            return (id, volume, self.readMute(deviceID: id))
         }) { [weak self] result in
-            guard let self, !self.writing, let (id, volume, muted) = result else { return }
+            guard let self, !self.writing, self.routeRevision == revision else { return }
+            guard let (id, volume, muted) = result else {
+                self.invalidateRoute()
+                return
+            }
             self.rebindVolumeListeners(deviceID: id)
             self.applyVolume(volume, muted: muted)
+            if !self.canAdjustVolume { self.canAdjustVolume = true }
         }
     }
 
@@ -975,7 +1006,7 @@ public final class SystemVolumeObserver: ObservableObject {
     }
 
     public func setVolume(_ newVolume: Double) {
-        guard observedDeviceID != kAudioObjectUnknown else { refresh(); return }
+        guard canAdjustVolume, observedDeviceID != kAudioObjectUnknown else { return }
         let clamped = max(0.0, min(1.0, newVolume))
         volume = clamped
         writes.submit(device: observedDeviceID, level: Float(clamped))
@@ -1040,6 +1071,7 @@ public final class SystemVolumeObserver: ObservableObject {
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.invalidateRoute()
                 self.refresh()
             }
         }
