@@ -451,14 +451,20 @@ public final class AirPodsHardwareSwitchController {
         )
     }
 
-    /// Only for a temporary settings session. Reopen the control channel once
-    /// to obtain the normal configuration dump without dropping the audio link.
-    func refreshTemporarySettings() {
-        guard aacpSessionEnabled, sessionPhase == .active, hasActiveAACPSocket else { return }
+    /// Reopens only the L2CAP control channel (`PSM 0x1001`) once to obtain a fresh
+    /// `0x09` configuration dump without dropping Classic Bluetooth or A2DP audio.
+    /// Sending `handshakePacket` on an already-open channel returns `0x85` and omits `0x09`.
+    @discardableResult
+    func refreshSettings(keepHeartRateOff: Bool = true, allowReclaim: Bool = false) -> Bool {
+        guard aacpSessionEnabled, sessionPhase == .active, hasActiveAACPSocket else { return false }
+        sessionKeepHeartRateOff = keepHeartRateOff
         let gen = sync.nextGeneration()
         isPerformingTakeover = true
-        claimAttempt = 2 // A verification failure must not start another eviction.
+        // Temporary sessions never start another eviction loop on readback; persistent
+        // sessions get one reclaim attempt if bluetoothd races into the 260ms gap.
+        claimAttempt = allowReclaim ? 1 : 2
         reopenControlChannel(generation: gen, readingBack: true)
+        return true
     }
 
     private func transitionFromEvictToClaimChannel(generation gen: UInt64) {

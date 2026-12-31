@@ -652,6 +652,33 @@ public struct AirPodsPro3State: Codable, Sendable, Equatable {
     // Hearing Health
     public var hearingHealth: HearingHealthConfiguration
 
+    // AACP reports the cap, but the limit lives on the buds after we release the channel.
+    private var reportedLimits: [String: Int]?
+    private var limitKey: String { macAddress.lowercased().replacingOccurrences(of: "-", with: ":") }
+
+    public var reportedPPELimit: Int? {
+        guard hearingHealth.ppeHearingProtectionEnabled, let value = reportedLimits?[limitKey],
+              (75...100).contains(value) else { return nil }
+        return value
+    }
+
+    mutating func recordPPELimit(_ value: Int) {
+        guard !macAddress.isEmpty, (75...100).contains(value) else { return }
+        let key = limitKey
+        if reportedLimits == nil { reportedLimits = [:] }
+        reportedLimits?[key] = value
+        hearingHealth.ppeCapLeveldB = value
+    }
+
+    mutating func migrateLegacyPPELimit() {
+        guard reportedLimits == nil else { return }
+        reportedLimits = [:]
+        // Old snapshots used 85 as an unverified default. Never label that as a report.
+        if hearingHealth.ppeCapLeveldB != HearingHealthConfiguration().ppeCapLeveldB {
+            recordPPELimit(hearingHealth.ppeCapLeveldB)
+        }
+    }
+
     // Widget Preferences
     public var widgetBudGroupingMode: WidgetBudGroupingMode
     public var widgetBackgroundStyle: WidgetBackgroundStyle?

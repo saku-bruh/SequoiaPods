@@ -206,7 +206,9 @@ public struct MenuBarPopoverView: View {
                         .font(.system(size: 12))
                         .lineLimit(1)
                     if manager.pendingSetting == .adaptiveVolumeConfig {
-                        Text("Waiting…").font(.caption).foregroundStyle(.secondary)
+                        Text(manager.checkingSetting ? "Checking…" : "Updating…").font(.caption).foregroundStyle(.secondary)
+                    } else if manager.unchangedSetting == .adaptiveVolumeConfig {
+                        Text("No change").font(.caption).foregroundStyle(.secondary)
                     } else if manager.unconfirmedSetting == .adaptiveVolumeConfig {
                         Text("Unconfirmed").font(.caption).foregroundStyle(.secondary)
                     }
@@ -231,7 +233,7 @@ public struct MenuBarPopoverView: View {
                         Text("Hearing Protection")
                             .font(.system(size: 12))
                             .lineLimit(1)
-                        if manager.state.hearingHealth.ppeHearingProtectionEnabled, let limit = manager.reportedPPELimit {
+                        if let limit = manager.reportedPPELimit {
                             Text("\(limit) dBA")
                                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(Color(nsColor: .systemGreen))
@@ -257,8 +259,8 @@ public struct MenuBarPopoverView: View {
                     } else if manager.unconfirmedSetting == .ppeToggleConfig {
                         Text("Couldn’t read the setting from AirPods.").font(.caption).foregroundStyle(.secondary)
                     }
-                    if manager.state.hearingHealth.ppeHearingProtectionEnabled && manager.reportedPPELimit == 82 {
-                        Text("Media limit reported by AirPods")
+                    if manager.reportedPPELimit != nil {
+                        Text("Media limit last reported by AirPods")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
@@ -335,26 +337,17 @@ public struct MenuBarPopoverView: View {
                 Divider()
                     .padding(.vertical, 8)
 
-                // Auto-Pause on Ear Removal (AACP 0x06) — mirrors native ear-removal pause/resume while AACP is active.
                 HStack(spacing: 6) {
                     Text("Auto-Pause on Ear Removal")
                         .font(.system(size: 12))
                         .lineLimit(1)
-                    if !manager.aacpSessionPhase.isActive {
-                        Text("AACP")
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.primary.opacity(0.08)))
-                    }
                     Spacer(minLength: 4)
                     Toggle("", isOn: $manager.autoPauseOnEarRemoval)
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .labelsHidden()
                 }
-                .help("Pauses playback when you remove an AirPod and resumes when you put it back in while Adaptive Audio (AACP) is active. macOS handles this natively when AACP is off.")
+                .help("Pauses playback when you remove an AirPod and resumes playback it paused when you put it back. Works with or without AACP.")
 
                 Divider()
                     .padding(.vertical, 8)

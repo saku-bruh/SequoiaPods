@@ -133,6 +133,7 @@ public final class SharedBatteryStore: @unchecked Sendable {
         // 1. Try App Support JSON file
         if let data = try? Data(contentsOf: sharedStateFileURL),
            var decoded = try? decoder.decode(AirPodsPro3State.self, from: data) {
+            decoded.migrateLegacyPPELimit()
             Self.applyLiveIOKitPowerSources(to: &decoded, includeAccessories: true, persistLastKnown: persistLastKnown)
             return decoded
         }
@@ -140,6 +141,7 @@ public final class SharedBatteryStore: @unchecked Sendable {
         // 2. Try standard UserDefaults
         if let data = UserDefaults.standard.data(forKey: Self.stateDefaultsKey),
            var decoded = try? decoder.decode(AirPodsPro3State.self, from: data) {
+            decoded.migrateLegacyPPELimit()
             Self.applyLiveIOKitPowerSources(to: &decoded, includeAccessories: true, persistLastKnown: persistLastKnown)
             return decoded
         }

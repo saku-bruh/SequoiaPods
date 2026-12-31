@@ -77,6 +77,25 @@ func slowSystemServiceDoesNotBlockMainActorOrAccumulateWork() async throws {
     #expect(change.report(.adaptiveVolumeConfig, value: 2) == .pending)
 }
 
+@Test @MainActor func persistentSessionSettingReadbackReopensAndReportsResult() {
+    for id in [AACPControlCommandID.adaptiveVolumeConfig, .ppeToggleConfig] {
+        var change = DeviceSettingChange(id: id, enabled: true, temporary: false)
+        // Persistent sessions always enqueue the explicit user toggle instead of short-circuiting.
+        #expect(change.report(id, value: 1) == .pending)
+        guard let packet = change.enqueue() else {
+            Issue.record("Expected packet for persistent setting change")
+            return
+        }
+        let written = change.didWrite(packet)
+        #expect(written)
+        let readback = change.beginReadback()
+        #expect(readback)
+        #expect(change.report(id, value: 1) == .confirmed)
+        #expect(change.report(id, value: 2) == .unchanged)
+    }
+    #expect(!AirPodsHardwareSwitchController.shared.refreshSettings(keepHeartRateOff: true, allowReclaim: true))
+}
+
 @Test func startupPromptsAreOrderedAndNeverRepeated() {
     let ask = StereoHFPController.shouldRequestMicrophone
     #expect(!ask(.notDetermined, .notDetermined, false))
@@ -140,4 +159,57 @@ func slowSystemServiceDoesNotBlockMainActorOrAccumulateWork() async throws {
     #expect(!matches("USB Headphones", address))
     #expect(!matches("11-22-33-44-55-66:output", address))
     #expect(!matches(address + ":input", address))
+}
+
+@Test
+func classicEarRemovalSurvivesPrimarySwapAndUnknownSamples() {
+    typealias Manager = AirPodsPro3BluetoothManager
+    typealias Placement = Manager.EarPlacement
+    let reports: [(UInt8, UInt8)] = [(0,0), (1,0), (3,0), (0,1), (0,1), (0,0)]
+    var previous: Placement?
+    var actions: [Manager.EarRemovalPlaybackAction] = []
+    for (p, s) in reports {
+        guard let placement = Placement(primary: p, secondary: s), placement != previous else { continue }
+        defer { previous = placement }
+        guard let previous else { continue }
+        actions.append(Manager.earRemovalPlaybackAction(
+            enabled: true, prevInEarCount: previous.worn, nowInEarCount: placement.worn,
+            nowInCaseCount: placement.docked, didAutoPause: actions.last == .pause))
+    }
+    #expect(actions == [.pause, .resume])
+    #expect(Placement(primary: 2, secondary: 0) == Placement(worn: 1, docked: 1))
+    #expect(Placement(primary: 0, secondary: 3) == nil)
+}
+
+@Test
+func earFallbackIgnoresHelpersAndAlreadyPausedPlayers() {
+    let outputs: Set<String> = ["com.apple.Music", "iordv.Droppy", "com.rogueamoeba.SoundSource",
+                                "com.apple.systemsoundserverd", "com.saku.StreamKeeper", "net.whatsapp.WhatsApp"]
+    #expect(!AirPodsPro3BluetoothManager.shouldAutoPause(activeBundleIDs: outputs,
+                                                         knownPlayerIsPlaying: ["com.apple.Music": false]))
+    #expect(AirPodsPro3BluetoothManager.shouldAutoPause(activeBundleIDs: outputs,
+                                                        knownPlayerIsPlaying: ["com.apple.Music": true]))
+}
+
+@Test
+func reportedLimitSurvivesReleaseAndRelaunchForSameBudsOnly() throws {
+    var state = AirPodsPro3State()
+    state.macAddress = "AB-CD-EF-12-34-56"
+    var initial = state
+    initial.migrateLegacyPPELimit()
+    #expect(initial.reportedPPELimit == nil)
+    state.hearingHealth.ppeCapLeveldB = 82
+    state.migrateLegacyPPELimit()
+    #expect(state.reportedPPELimit == 82)
+    state = try JSONDecoder().decode(AirPodsPro3State.self, from: JSONEncoder().encode(state))
+    state.macAddress = "ab:cd:ef:12:34:56"
+    #expect(state.reportedPPELimit == 82)
+    state.recordPPELimit(85)
+    state.recordPPELimit(0)
+    #expect(state.reportedPPELimit == 85)
+    state.hearingHealth.ppeHearingProtectionEnabled = false
+    #expect(state.reportedPPELimit == nil)
+    state.hearingHealth.ppeHearingProtectionEnabled = true
+    state.macAddress = "12:34:56:ab:cd:ef"
+    #expect(state.reportedPPELimit == nil)
 }

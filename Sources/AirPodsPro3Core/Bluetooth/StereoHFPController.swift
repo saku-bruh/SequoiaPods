@@ -631,7 +631,8 @@ enum StereoHFPHardware {
         getUInt32(client, selector: kAudioProcessPropertyIsRunningInput) == 1
     }
 
-    static func externalMicClient(excludingPID: pid_t, previous: AudioObjectID? = nil) -> AudioObjectID? {
+    static func externalMicClient(excludingPID: pid_t, previous: AudioObjectID? = nil,
+                                  ignoringBundleIDs: Set<String> = []) -> AudioObjectID? {
         if let previous, inputRunning(previous) { return previous }
         var listAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -660,7 +661,7 @@ enum StereoHFPHardware {
                 continue
             }
             if let bid = getCFString(procID, selector: kAudioProcessPropertyBundleID),
-               bid == "com.apple.CoreSpeech" {
+               bid == "com.apple.CoreSpeech" || ignoringBundleIDs.contains(bid) {
                 continue
             }
             return procID
