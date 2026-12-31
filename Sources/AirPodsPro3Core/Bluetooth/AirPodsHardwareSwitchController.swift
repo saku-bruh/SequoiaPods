@@ -119,6 +119,10 @@ public final class AirPodsHardwareSwitchController {
 
     /// Paced outbound PDU queue (1 packet per 65ms so `Server.PipeMgr` sends each as a separate L2CAP PDU)
     private var txQueue: [Data] = []
+    private var openAttempt = 0
+    private var socketRevision = 0
+    private var writeRetries = 0
+    var onPacketWritten: ((Data) -> Void)?
     private var txDrainScheduled: Bool = false
 
     public var onAACPPacketReceived: ((Data) -> Void)?
@@ -128,7 +132,7 @@ public final class AirPodsHardwareSwitchController {
     // MARK: - Device & Peer Resolution
 
     /// Returns `true` only if `device` is a genuine Apple AirPods Pro 3 (`0x2027`, `0x2028`, `0x2029`).
-    public static func isAirPodsPro3Device(_ device: IOBluetoothDevice) -> Bool {
+    public nonisolated static func isAirPodsPro3Device(_ device: IOBluetoothDevice) -> Bool {
         guard device.responds(to: NSSelectorFromString("classicPeer")),
               let peer = device.value(forKey: "classicPeer") as? NSObject else {
             return false
@@ -136,7 +140,7 @@ public final class AirPodsHardwareSwitchController {
         return isAirPodsPro3Peer(peer)
     }
 
-    public static func isAirPodsPro3Peer(_ peer: NSObject) -> Bool {
+    public nonisolated static func isAirPodsPro3Peer(_ peer: NSObject) -> Bool {
         guard let pid = peer.value(forKey: "productID") as? UInt16,
               AirPodsPro3Hardware.isAirPodsPro3(productID: pid) else {
             return false
@@ -273,6 +277,8 @@ public final class AirPodsHardwareSwitchController {
         onFailed: @escaping @MainActor (String) -> Void
     ) {
         guard sessionGeneration == gen, aacpSessionEnabled else { return }
+        openAttempt += 1
+        let attempt = openAttempt
         isOpeningChannel = true
         lastOpenAttemptTime = Date()
         let peerState = peer.value(forKey: "state") as? Int ?? -1
@@ -281,7 +287,7 @@ public final class AirPodsHardwareSwitchController {
         let block: @convention(block) (AnyObject?, Int32) -> Void = { [weak self] ch, status in
             guard let chObj = ch as? NSObject else {
                 Task { @MainActor [weak self] in
-                    guard let self, self.sessionGeneration == gen else { return }
+                    guard let self, self.sessionGeneration == gen, self.openAttempt == attempt, self.isOpeningChannel else { return }
                     self.isOpeningChannel = false
                     onFailed("L2CAP open failed (status \(status))")
                 }
@@ -289,7 +295,7 @@ public final class AirPodsHardwareSwitchController {
             }
             let sock = (chObj.value(forKey: "socketFD") as? Int32) ?? -1
             Task { @MainActor [weak self] in
-                guard let self, self.sessionGeneration == gen, self.aacpSessionEnabled else { return }
+                guard let self, self.sessionGeneration == gen, self.openAttempt == attempt, self.isOpeningChannel, self.aacpSessionEnabled else { return }
                 self.isOpeningChannel = false
                 if status == 0 && sock >= 0 {
                     NSLog("SequoiaPods AACP: L2CAP PSM 0x1001 opened (fd %d)", sock)
@@ -312,11 +318,9 @@ public final class AirPodsHardwareSwitchController {
         openFn(peer, openSel, AirPodsPro3Hardware.aacpL2CAPPSM)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-            guard let self, self.sessionGeneration == gen else { return }
-            if self.isOpeningChannel {
-                self.isOpeningChannel = false
-                onFailed("L2CAP open timed out (no response in 3s)")
-            }
+            guard let self, self.sessionGeneration == gen, self.openAttempt == attempt, self.isOpeningChannel else { return }
+            self.isOpeningChannel = false
+            onFailed("L2CAP open timed out (no response in 3s)")
         }
     }
 
@@ -447,14 +451,27 @@ public final class AirPodsHardwareSwitchController {
         )
     }
 
+    /// Only for a temporary settings session. Reopen the control channel once
+    /// to obtain the normal configuration dump without dropping the audio link.
+    func refreshTemporarySettings() {
+        guard aacpSessionEnabled, sessionPhase == .active, hasActiveAACPSocket else { return }
+        let gen = sync.nextGeneration()
+        isPerformingTakeover = true
+        claimAttempt = 2 // A verification failure must not start another eviction.
+        reopenControlChannel(generation: gen, readingBack: true)
+    }
+
     private func transitionFromEvictToClaimChannel(generation gen: UInt64) {
+        reopenControlChannel(generation: gen, readingBack: false)
+    }
+
+    private func reopenControlChannel(generation gen: UInt64, readingBack: Bool) {
         guard sessionGeneration == gen, aacpSessionEnabled else { return }
         awaitingEvictProbeReply = false
         evictProbeWorkItem?.cancel()
         evictProbeWorkItem = nil
 
-        NSLog("SequoiaPods AACP: Channel #1 evicted bluetoothd — closing #1 and claiming #2…")
-        setPhase(.takingOver("Opening H2 DSP channel…"))
+        setPhase(.takingOver(readingBack ? "Checking AirPods settings…" : "Opening H2 DSP channel…"))
         teardownSocket(reportClosure: false)
 
         // Wait 260ms for L2CAP disconnect handshake to settle before opening Channel #2.
@@ -497,8 +514,7 @@ public final class AirPodsHardwareSwitchController {
         bootstrapPackets.append(contentsOf: [
             AACPPacketBuilder.hostCapabilitiesPacket,      // 0x4D 0x00 0xFF 0x02 (macOS Sequoia FeatureFlags)
             AACPPacketBuilder.requestNotificationsPacket,  // 0x0F 0x00 FF FF FF FF
-            AACPPacketBuilder.setOwnershipState(owned: true), // 0x09 0x00 0x06 0x01 (Audio ownership, matching bluetoothd)
-            AACPPacketBuilder.regionalHearingUnlockPacket  // 0x29 0x00 00 FF FF FF FF FF FF FF
+            AACPPacketBuilder.setOwnershipState(owned: true)
         ])
         if sessionKeepHeartRateOff {
             bootstrapPackets.append(RTBuddyHeartRateMachine.hrOffPayload)
@@ -527,11 +543,16 @@ public final class AirPodsHardwareSwitchController {
     private func setupSocketReadSource(sock: Int32, generation gen: UInt64) {
         readSource?.cancel()
         readSource = nil
+        let revision = socketRevision
+        var noSignal: Int32 = 1
+        _ = setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
         let source = DispatchSource.makeReadSource(fileDescriptor: sock, queue: .main)
         source.setEventHandler { [weak self] in
             guard let self, self.sessionGeneration == gen else { return }
             var buf = [UInt8](repeating: 0, count: 65536)
-            while true {
+            // Limit each pass so a flood of sensor frames cannot starve AppKit.
+            for _ in 0..<16 {
+                guard self.socketRevision == revision, self.l2capSocketFD == sock else { return }
                 let n = recv(sock, &buf, buf.count, MSG_DONTWAIT)
                 if n > 0 {
                     let data = Data(buf[0..<n])
@@ -661,6 +682,8 @@ public final class AirPodsHardwareSwitchController {
 
     private func teardownSocket(reportClosure: Bool) {
         // 1. Always cancel DispatchSourceRead BEFORE releasing the channel/FD!
+        socketRevision += 1
+        writeRetries = 0
         readSource?.cancel()
         readSource = nil
         txQueue.removeAll()
@@ -748,10 +771,12 @@ public final class AirPodsHardwareSwitchController {
             }
         }
 
+        let revision = socketRevision
         let frames = Self.extractAACPFrames(from: bytes)
         guard !frames.isEmpty else { return }
 
         for slice in frames {
+            guard revision == socketRevision, sessionGeneration == gen else { return }
             let sliceBytes = [UInt8](slice)
             let opcodeLo = sliceBytes[4]
             let opcodeHi = sliceBytes[5]
@@ -817,23 +842,37 @@ public final class AirPodsHardwareSwitchController {
         txDrainScheduled = true
         let gen = sessionGeneration
 
-        let packet = txQueue.removeFirst()
+        let revision = socketRevision
+        let packet = txQueue[0]
         let written = packet.withUnsafeBytes { ptr in
-            write(l2capSocketFD, ptr.baseAddress, ptr.count)
+            send(l2capSocketFD, ptr.baseAddress, ptr.count, MSG_DONTWAIT)
         }
-        txPackets += 1
-        onTrafficUpdated?()
-        NSLog("SequoiaPods AACP TX(%ld): %@", written, Self.hex([UInt8](packet)))
-
-        if written <= 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
-            teardownSocket(reportClosure: true)
+        if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) && writeRetries < 20 {
+            writeRetries += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
+                guard let self, self.sessionGeneration == gen, self.socketRevision == revision else { return }
+                self.txDrainScheduled = false
+                self.scheduleTxDrain()
+            }
             return
         }
+        guard written == packet.count else {
+            teardownSocket(reportClosure: false)
+            aacpSessionEnabled = false
+            isPerformingTakeover = false
+            setPhase(.failed("Could not send AirPods command"))
+            return
+        }
+        writeRetries = 0
+        txQueue.removeFirst()
+        txPackets += 1
+        onPacketWritten?(packet)
+        onTrafficUpdated?()
 
         // Wait 65ms before writing the next packet so bluetoothd's Server.PipeMgr
         // flushes each packet as its own distinct L2CAP PDU!
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.065) { [weak self] in
-            guard let self, self.sessionGeneration == gen else { return }
+            guard let self, self.sessionGeneration == gen, self.socketRevision == revision else { return }
             self.txDrainScheduled = false
             if !self.txQueue.isEmpty && self.l2capSocketFD >= 0 {
                 self.scheduleTxDrain()
@@ -880,140 +919,5 @@ public final class AirPodsHardwareSwitchController {
             let fn = unsafeBitCast(peer.method(for: sel), to: SetU32Fn.self)
             fn(peer, sel, value)
         }
-    }
-
-    // MARK: - Fast <1s Direct Connect & Immediate CoreAudio Default Output Routing
-
-    public func connectDirectlyAndRouteAudio(macAddress: String, deviceName: String) {
-        guard let dev = device(forAddress: macAddress) else { return }
-        if !dev.isConnected() {
-            _ = dev.openConnection()
-        }
-        _ = Self.setAsDefaultCoreAudioOutputDevice(macAddress: macAddress, deviceName: deviceName)
-        ensureAACPChannelOpen(macAddress: macAddress)
-    }
-
-    @discardableResult
-    public static func setAsDefaultCoreAudioOutputDevice(macAddress: String, deviceName: String) -> Bool {
-        var propAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var dataSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(
-            AudioObjectID(kAudioObjectSystemObject),
-            &propAddress,
-            0,
-            nil,
-            &dataSize
-        ) == noErr, dataSize > 0 else {
-            return false
-        }
-
-        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
-        var deviceIDs = [AudioDeviceID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &propAddress,
-            0,
-            nil,
-            &dataSize,
-            &deviceIDs
-        ) == noErr else {
-            return false
-        }
-
-        let cleanColonAddr = macAddress.replacingOccurrences(of: "-", with: ":").lowercased()
-        let cleanDashAddr = macAddress.replacingOccurrences(of: ":", with: "-").lowercased()
-        let cleanName = deviceName.lowercased()
-
-        for id in deviceIDs {
-            guard hasOutputStreams(deviceID: id) else { continue }
-            let uid = (deviceStringProperty(deviceID: id, selector: kAudioDevicePropertyDeviceUID) ?? "").lowercased()
-            let name = (deviceStringProperty(deviceID: id, selector: kAudioObjectPropertyName) ?? "").lowercased()
-
-            let matchesAddr = (!cleanColonAddr.isEmpty && (uid.contains(cleanColonAddr) || uid.contains(cleanDashAddr)))
-            let matchesExactName = cleanColonAddr.isEmpty && !cleanName.isEmpty && name == cleanName
-
-            if matchesAddr || matchesExactName {
-                var targetID = id
-                let idSize = UInt32(MemoryLayout<AudioDeviceID>.size)
-
-                var defOutAddr = AudioObjectPropertyAddress(
-                    mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-                    mScope: kAudioObjectPropertyScopeGlobal,
-                    mElement: kAudioObjectPropertyElementMain
-                )
-                _ = AudioObjectSetPropertyData(
-                    AudioObjectID(kAudioObjectSystemObject),
-                    &defOutAddr,
-                    0,
-                    nil,
-                    idSize,
-                    &targetID
-                )
-
-                var sysOutAddr = AudioObjectPropertyAddress(
-                    mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice,
-                    mScope: kAudioObjectPropertyScopeGlobal,
-                    mElement: kAudioObjectPropertyElementMain
-                )
-                _ = AudioObjectSetPropertyData(
-                    AudioObjectID(kAudioObjectSystemObject),
-                    &sysOutAddr,
-                    0,
-                    nil,
-                    idSize,
-                    &targetID
-                )
-                return true
-            }
-        }
-        return false
-    }
-
-    private static func hasOutputStreams(deviceID: AudioDeviceID) -> Bool {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyStreamConfiguration,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size) == noErr, size > 0 else {
-            return false
-        }
-        let bufferListPtr = UnsafeMutableRawPointer.allocate(
-            byteCount: Int(size),
-            alignment: MemoryLayout<AudioBufferList>.alignment
-        )
-        defer { bufferListPtr.deallocate() }
-        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, bufferListPtr) == noErr else {
-            return false
-        }
-        let bufferList = UnsafeMutableAudioBufferListPointer(bufferListPtr.assumingMemoryBound(to: AudioBufferList.self))
-        var channels: UInt32 = 0
-        for buf in bufferList {
-            channels += buf.mNumberChannels
-        }
-        return channels > 0
-    }
-
-    private static func deviceStringProperty(
-        deviceID: AudioDeviceID,
-        selector: AudioObjectPropertySelector
-    ) -> String? {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var cfStr: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &cfStr)
-        guard status == noErr, let unwrapped = cfStr?.takeUnretainedValue() else {
-            return nil
-        }
-        return unwrapped as String
     }
 }

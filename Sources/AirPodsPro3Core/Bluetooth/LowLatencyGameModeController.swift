@@ -231,15 +231,17 @@ private final class LowLatencyListenerToken: @unchecked Sendable {
         registry[assigned] = context
         registryLock.unlock()
 
-        guard let clientData = UnsafeMutableRawPointer(bitPattern: assigned) else {
-            registryLock.lock(); registry.removeValue(forKey: assigned); registryLock.unlock()
-            return nil
-        }
-
-        var addr = address
-        guard AudioObjectAddPropertyListener(objectID, &addr, Self.trampoline, clientData) == noErr else {
-            registryLock.lock(); registry.removeValue(forKey: assigned); registryLock.unlock()
-            return nil
+        let id = assigned
+        // Registration and removal share one FIFO, including a device that
+        // disappears while its registration is still pending.
+        HardwareListenerQueue.shared.async {
+            guard !context.isInvalidated else { return }
+            var addr = address
+            if AudioObjectAddPropertyListener(objectID, &addr, Self.trampoline, UnsafeMutableRawPointer(bitPattern: id)) != noErr {
+                registryLock.lock()
+                registry.removeValue(forKey: id)
+                registryLock.unlock()
+            }
         }
         return LowLatencyListenerToken(objectID: objectID, address: address, tokenID: assigned)
     }
@@ -261,8 +263,8 @@ private final class LowLatencyListenerToken: @unchecked Sendable {
         Self.registryLock.unlock()
         removed?.markInvalidated()
 
-        var addr = address
-        if AudioObjectHasProperty(objectID, &addr) {
+        HardwareListenerQueue.shared.async { [address, objectID, tokenID] in
+            var addr = address
             _ = AudioObjectRemovePropertyListener(objectID, &addr, Self.trampoline, UnsafeMutableRawPointer(bitPattern: tokenID))
         }
     }
@@ -537,9 +539,13 @@ public final class LowLatencyGameModeController: ObservableObject {
         }
     }
 
+    private let probe = HardwareProbe("lowLatency")
     public func refresh() {
-        let snap = LowLatencyHardware.discoverTargetAirPods(macAddress: targetMacAddress)
-        applySnapshot(snap)
+        let target = targetMacAddress
+        probe.read({ LowLatencyHardware.discoverTargetAirPods(macAddress: target) }) { [weak self] snap in
+            guard let self, self.targetMacAddress == target else { return }
+            self.applySnapshot(snap)
+        }
     }
 
     /// Clean teardown on app quit: releases CoreAudio listeners and resets `'lola' = 0` on live hardware.
@@ -643,24 +649,9 @@ public final class LowLatencyGameModeController: ObservableObject {
                     applyHardwareLola(deviceID: snap.outputDeviceID, enabled: false)
                     return
                 }
-            } else if !isTransitioning && snap.isInSCO && snap.isGameModeActive && !snap.isOutputRunning {
-                // Never leave gmav=1 active inside Stereo HFP (tsco) — forces bitcrunched 10ms HAoS codec 130.
-                // Briefly bounce through A2DP when idle to clear lola=0 cleanly.
-                let deviceID = snap.outputDeviceID
-                let gen = beginTransition(timeout: 2.0)
-                let bounced = StereoHFPController.shared.performBriefA2DPBounce { [weak self] in
-                    guard let self, self.transitionGeneration == gen else { return }
-                    _ = LowLatencyHardware.setLowLatencyMode(deviceID, enabled: false)
-                    self.finishTransition()
-                    self.pendingDesiredState = nil
-                    self.scheduleFollowUpRefreshes(delays: [0.3, 0.9])
-                }
-                if !bounced {
-                    finishTransition()
-                } else {
-                    return
-                }
             }
+            // Wait for a natural A2DP return. An idle-looking SCO stream can be
+            // the short gap between a call app's microphone retries.
         }
 
         recomputeState(snap)
@@ -673,7 +664,7 @@ public final class LowLatencyGameModeController: ObservableObject {
         pendingDesiredState = nil
         let desired = isEnabled
 
-        guard let snap = LowLatencyHardware.discoverTargetAirPods(macAddress: targetMacAddress) else {
+        guard let snap = snapshot else {
             applySnapshot(nil)
             return
         }
@@ -717,7 +708,7 @@ public final class LowLatencyGameModeController: ObservableObject {
             let gen = beginTransition(timeout: 2.0)
             let bounced = StereoHFPController.shared.performBriefA2DPBounce { [weak self] in
                 guard let self, self.transitionGeneration == gen else { return }
-                _ = LowLatencyHardware.setLowLatencyMode(deviceID, enabled: false)
+                self.queueWrite(deviceID, enabled: false)
                 self.resetPlaybackCheck()
                 self.finishTransition()
                 self.scheduleFollowUpRefreshes(delays: [0.3, 0.9])
@@ -764,32 +755,27 @@ public final class LowLatencyGameModeController: ObservableObject {
         transitionTimeoutWorkItem = nil
     }
 
+    private func queueWrite(_ deviceID: AudioDeviceID, enabled: Bool) {
+        let target = targetMacAddress
+        probe.queue.async {
+            guard let live = LowLatencyHardware.discoverTargetAirPods(macAddress: target),
+                  live.outputDeviceID == deviceID, live.isInA2DP, live.isLolaSettable,
+                  !StereoHFPHardware.isExternalMicActive(excludingPID: getpid()) else { return }
+            _ = LowLatencyHardware.setLowLatencyMode(deviceID, enabled: enabled)
+        }
+    }
+
     private func applyHardwareLola(deviceID: AudioDeviceID, enabled: Bool) {
         lastLolaWriteValue = enabled
         lastLolaWriteUptime = ProcessInfo.processInfo.systemUptime
         // A failed write must not enqueue itself again on every confirmation.
-        _ = LowLatencyHardware.setLowLatencyMode(deviceID, enabled: enabled)
+        queueWrite(deviceID, enabled: enabled)
         if enabled, snapshot?.isOutputRunning == true {
             playbackDevice = deviceID
             _ = playbackGate.observe(deviceID: deviceID, eligible: true, active: true,
                                      now: lastLolaWriteUptime)
         }
-        // Re-read immediately and schedule bounded confirmations for bluetoothd's
-        // async jitter buffer transition (150 -> 60 -> 30 ms AoS, or 30 -> 60 -> 150 ms).
-        if let updated = LowLatencyHardware.discoverTargetAirPods(macAddress: targetMacAddress) {
-            snapshot = updated
-            isSupported = updated.isSupported
-            isHardwareGameModeActive = updated.isGameModeActive
-            isSelectedOutputDevice = updated.isDefaultOutput || updated.isOutputRunning
-            jitterBufferMs = updated.dynamicJitterMs.map { Int($0) }
-            halLatencyMs = updated.halLatencyMs
-            if updated.isInA2DP, let jitter = updated.dynamicJitterMs {
-                latencyMs = Double(jitter)
-            } else {
-                latencyMs = updated.halLatencyMs
-            }
-            recomputeState(updated)
-        }
+        refresh()
         scheduleFollowUpRefreshes(delays: [0.18, 0.55, 1.3, 2.5])
     }
 

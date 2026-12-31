@@ -68,6 +68,13 @@ public struct MenuBarPopoverView: View {
                     .fill(Color.primary.opacity(0.06))
             )
 
+            if (!manager.state.isConnected || manager.routedElsewhere) && !manager.state.macAddress.isEmpty {
+                Button(manager.connecting ? "Connecting…" : manager.connectionFailure ? "Retry Connection" : manager.routedElsewhere ? "Use on This Mac" : "Connect AirPods") {
+                    manager.connectCachedDeviceDirectly()
+                }
+                .disabled(manager.connecting || manager.aacpSessionPhase.isInFlight)
+            }
+
             // 1. Sound (Volume)
             SequoiaVolumeSlider()
 
@@ -192,18 +199,15 @@ public struct MenuBarPopoverView: View {
                 Divider()
                     .padding(.vertical, 8)
 
-                // Adaptive Volume (Personalized Volume, AACP 0x26) — always visible in popover; auto-starts zero-drop AACP if toggled while off.
+                // These settings persist on the AirPods after the control session ends.
                 HStack(spacing: 6) {
                     Text("Adaptive Volume")
                         .font(.system(size: 12))
                         .lineLimit(1)
-                    if !manager.aacpSessionPhase.isActive {
-                        Text("AACP")
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    if manager.pendingSetting == .adaptiveVolumeConfig {
+                        Text("Waiting…").font(.caption).foregroundStyle(.secondary)
+                    } else if manager.unconfirmedSetting == .adaptiveVolumeConfig {
+                        Text("Unconfirmed").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 4)
                     Toggle("", isOn: Binding(
@@ -213,7 +217,7 @@ public struct MenuBarPopoverView: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .labelsHidden()
-                    .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring)
+                    .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring || manager.pendingSetting != nil)
                 }
                 .help("Personalized Volume — automatically adjusts media volume based on your environment")
 
@@ -233,13 +237,6 @@ public struct MenuBarPopoverView: View {
                                 .padding(.horizontal, 5.5)
                                 .padding(.vertical, 1)
                                 .background(Capsule().fill(Color(nsColor: .systemGreen).opacity(0.16)))
-                        } else if !manager.aacpSessionPhase.isActive {
-                            Text("AACP")
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Capsule().fill(Color.primary.opacity(0.08)))
                         }
                         Spacer(minLength: 4)
                         Toggle("", isOn: Binding(
@@ -249,9 +246,16 @@ public struct MenuBarPopoverView: View {
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .labelsHidden()
-                        .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring)
+                        .disabled(!manager.state.isConnected || manager.aacpSessionPhase == .restoring || manager.pendingSetting != nil)
                     }
-                    .help("The AirPods report this limit. EN 352 Protection limits media playback to 82 dBA.")
+                    .help("Uses a temporary control session to change the setting on your AirPods.")
+                    if manager.pendingSetting == .ppeToggleConfig {
+                        Text(manager.checkingSetting ? "Checking Hearing Protection…" : "Updating Hearing Protection…").font(.caption).foregroundStyle(.secondary)
+                    } else if manager.unchangedSetting == .ppeToggleConfig {
+                        Text("AirPods reported no change.").font(.caption).foregroundStyle(.secondary)
+                    } else if manager.unconfirmedSetting == .ppeToggleConfig {
+                        Text("Couldn’t read the setting from AirPods.").font(.caption).foregroundStyle(.secondary)
+                    }
                     if manager.state.hearingHealth.ppeHearingProtectionEnabled && manager.reportedPPELimit == 82 {
                         Text("Media limit reported by AirPods")
                             .font(.system(size: 10))

@@ -44,54 +44,23 @@ struct AirPodsPro3ProtocolRunner {
         check(aaUpdates[0].macAddress == "F8:1E:49:B0:31:96" && aaUpdates[0].isLeft && aaUpdates[0].level == 57, "Must parse Primary/Left 57%")
         check(aaUpdates[1].macAddress == "F8:1E:49:B0:31:96" && !aaUpdates[1].isLeft && aaUpdates[1].level == 55, "Must parse Secondary/Right 55%")
 
-        // Verify SCO → A2DP universal playback recovery gating
-        let sco = StereoHFPAudioProfile.sco.rawValue
-        let a2dp = StereoHFPAudioProfile.a2dp.rawValue
-        check(
-            MediaRemotePlaybackRecovery.shouldTriggerRecovery(
-                previousProfileRaw: sco, newProfileRaw: a2dp,
-                previousInputRunning: false, newInputRunning: false,
-                isAirPodsDefaultOutput: true, isStereoCallTransitioning: false,
-                isExternalMicActive: false, secondsSinceLastRecovery: 10.0
-            ),
-            "Must recover playback on SCO→A2DP exit"
-        )
-        check(
-            MediaRemotePlaybackRecovery.shouldTriggerRecovery(
-                previousProfileRaw: a2dp, newProfileRaw: a2dp,
-                previousInputRunning: true, newInputRunning: false,
-                isAirPodsDefaultOutput: true, isStereoCallTransitioning: false,
-                isExternalMicActive: false, secondsSinceLastRecovery: 10.0
-            ),
-            "Must recover playback when mic session ends on A2DP"
-        )
-        check(
-            !MediaRemotePlaybackRecovery.shouldTriggerRecovery(
-                previousProfileRaw: a2dp, newProfileRaw: a2dp,
-                previousInputRunning: false, newInputRunning: false,
-                isAirPodsDefaultOutput: true, isStereoCallTransitioning: false,
-                isExternalMicActive: false, secondsSinceLastRecovery: 10.0
-            ),
-            "Must not recover when staying idle on A2DP"
-        )
-        check(
-            !MediaRemotePlaybackRecovery.shouldTriggerRecovery(
-                previousProfileRaw: sco, newProfileRaw: a2dp,
-                previousInputRunning: true, newInputRunning: false,
-                isAirPodsDefaultOutput: true, isStereoCallTransitioning: false,
-                isExternalMicActive: true, secondsSinceLastRecovery: 10.0
-            ),
-            "Must not recover while another mic session is active"
-        )
-        check(
-            !MediaRemotePlaybackRecovery.shouldTriggerRecovery(
-                previousProfileRaw: sco, newProfileRaw: a2dp,
-                previousInputRunning: false, newInputRunning: false,
-                isAirPodsDefaultOutput: true, isStereoCallTransitioning: false,
-                isExternalMicActive: false, secondsSinceLastRecovery: 1.0
-            ),
-            "Must respect 3s recovery cooldown"
-        )
+        var reconnectGate = PlaybackReconnectGate()
+        check(!reconnectGate.observe(playing: true, eligible: true, now: 0), "Ignore a single notification")
+        check(!reconnectGate.observe(playing: false, eligible: true, now: 1), "Reset after silence")
+        check(!reconnectGate.observe(playing: true, eligible: false, now: 2), "Disabled during calls")
+        check(!reconnectGate.observe(playing: true, eligible: true, now: 3), "Require sustained playback")
+        check(reconnectGate.observe(playing: true, eligible: true, now: 4), "Reconnect on sustained playback")
+        check(!reconnectGate.observe(playing: true, eligible: true, now: 5), "No immediate retry")
+        check(reconnectGate.observe(playing: true, eligible: true, now: 10), "One retry for delayed Switch release")
+        check(!reconnectGate.observe(playing: true, eligible: true, now: 50), "Bound attempts during continuous playback")
+        reconnectGate.disconnected(duringPlayback: true)
+        check(!reconnectGate.observe(playing: true, eligible: true, now: 60), "Respect disconnect during playback")
+        check(!reconnectGate.observe(playing: true, eligible: true, now: 62), "Wait for playback to stop")
+        for app in ["com.t3tools.t3code.helper", "com.apple.systemsoundserverd", "com.rogueamoeba.SoundSource", "net.whatsapp.WhatsApp"] {
+            check(!PlaybackReconnectGate.isMedia(app), "Ignore helper or call audio from \(app)")
+        }
+        check(PlaybackReconnectGate.isMedia("com.apple.Music"), "Accept music playback")
+        check(PlaybackReconnectGate.isMedia("com.apple.WebKit.WebContent"), "Accept browser playback")
 
         // Verify 1:1 native AACP auto-pause/resume on ear removal (both-bud & single-bud-with-case)
         check(

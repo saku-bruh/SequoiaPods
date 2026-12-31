@@ -55,6 +55,8 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             if !autoPauseOnEarRemoval { didAutoPauseForEarRemoval = false }
         }
     }
+    private let earProbe = HardwareProbe("earPause")
+    private var earRevision = 0
     private var didAutoPauseForEarRemoval = false
     private var lastAACPInEarCount: Int? = nil
     private var knownPlayerIsPlaying: [String: Bool] = [:]
@@ -76,7 +78,6 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     private var lastUserModeChangeTime: Date = .distantPast
     private var lastUserCycleMaskChangeTime: Date = .distantPast
     private var lastUserConversationalChangeTime: Date = .distantPast
-    private var lastUserPersonalizedVolumeChangeTime: Date = .distantPast
     private var lastUserOptimizedChargeLimitChangeTime: Date = .distantPast
     private var lastUserCustomEQChangeTime: Date = .distantPast
     private var lastUserChimeVolumeChangeTime: Date = .distantPast
@@ -94,14 +95,37 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     private var hrGeneration = 0
     private var hrRetried = false
     private var pendingConversationalAwareness: Bool?
-    private var pendingPersonalizedVolume: Bool?
     private var pendingOptimizedChargeLimit: Bool?
     private var pendingDEOCTempDisableUntil: Date?
     private var pendingCustomEQ: CustomEQSettings?
     private var pendingHeartRateMonitoring: Bool?
-    private var pendingPPEHearingProtection: Bool?
+    @Published private var settingChange: DeviceSettingChange?
+    public var pendingSetting: AACPControlCommandID? { settingChange?.id }
+    @Published public private(set) var unconfirmedSetting: AACPControlCommandID?
+    private var temporarySession: Bool { settingChange?.temporary == true }
+    private var settingTimeout: Task<Void, Never>?
+    private var settingStep: Task<Void, Never>?
+    @Published public private(set) var unchangedSetting: AACPControlCommandID?
+    public var checkingSetting: Bool { settingChange?.stage == .readingBack }
     private var heartRateTimeoutWorkItem: DispatchWorkItem?
     private var blePeekCentral: CBCentralManager?
+    private var awaitingBluetoothDecision = false
+
+    public func requestStartupPermissions() {
+        awaitingBluetoothDecision = true
+        if CBManager.authorization == .notDetermined {
+            // Use the existing central so the prompt also works with no paired buds.
+            triggerOneShotBLECasePeekIfNeeded()
+        }
+        finishStartupPermissionsIfReady()
+    }
+
+    private func finishStartupPermissionsIfReady() {
+        guard awaitingBluetoothDecision, CBManager.authorization != .notDetermined else { return }
+        awaitingBluetoothDecision = false
+        StereoHFPController.shared.requestMicrophonePermission()
+    }
+
     private var lastBLEPeekTime: Date = .distantPast
     private var logStreamProcess: Process?
     private var logStreamPipe: Pipe?
@@ -126,6 +150,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         initialState.latestHeartRate = nil
         // Reset transient audio-ducking flag across launches
         initialState.isConversationDuckingActive = false
+        if let enabled = UserDefaults.standard.object(forKey: "SequoiaPods.automaticConnection") as? Bool {
+            initialState.automaticConnectionEnabled = enabled
+        }
         self.state = initialState
         super.init()
 
@@ -187,6 +214,24 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     // MARK: - Lifecycle & Fast Direct Connection (<1s)
 
     public func startMonitoring() {
+        AirPodsHardwareSwitchController.shared.onPacketWritten = { [weak self] data in
+            guard let self, self.settingChange?.didWrite(data) == true else { return }
+            NSLog("SequoiaPods AACP: setting written, awaiting device report")
+            self.settingStep = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+                guard let self, self.settingChange?.beginReadback() == true else { return }
+                let hardware = AirPodsHardwareSwitchController.shared
+                if self.temporarySession {
+                    hardware.refreshTemporarySettings()
+                } else {
+                    // Never tear down an existing session for a settings read.
+                    hardware.writeRawAACP(AACPPacketBuilder.handshakePacket)
+                    hardware.writeRawAACP(AACPPacketBuilder.requestNotificationsPacket)
+                }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                self.finishSettingChange(confirmed: false)
+            }
+        }
         AirPodsHardwareSwitchController.shared.onAACPPacketReceived = { [weak self] frame in
             self?.handleIncomingL2CAPData(frame)
         }
@@ -200,18 +245,19 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                 UserDefaults.standard.removeObject(forKey: owner)
             }
             self.aacpSessionPhase = phase
-            self.advancedSessionActive = (phase != .inactive && phase != .restoring)
+            self.advancedSessionActive = phase.isActive || (phase.isInFlight && phase != .restoring)
             if phase.isActive {
-                if self.state.oneBudANCEnabled {
+                if self.pendingConversationalAwareness != nil ||
+                    self.pendingHeartRateMonitoring != nil || self.pendingCustomEQ != nil ||
+                    self.pendingOptimizedChargeLimit != nil || self.pendingDEOCTempDisableUntil != nil {
+                    self.settingChange?.temporary = false
+                }
+                if !self.temporarySession && self.state.oneBudANCEnabled {
                     self.sendAACPFrame(AACPPacketBuilder.setOneBudANC(enabled: true), summary: "Sync One-Bud ANC (0x1B = 1)")
                 }
                 if let pendingCA = self.pendingConversationalAwareness {
                     self.pendingConversationalAwareness = nil
                     self.setConversationalAwareness(pendingCA)
-                }
-                if let pendingPV = self.pendingPersonalizedVolume {
-                    self.pendingPersonalizedVolume = nil
-                    self.setPersonalizedVolume(pendingPV)
                 }
                 if let pendingOCL = self.pendingOptimizedChargeLimit {
                     self.pendingOptimizedChargeLimit = nil
@@ -229,18 +275,20 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                     self.pendingHeartRateMonitoring = nil
                     self.setHeartRateMonitoring(pendingHRM)
                 }
-                if let pendingPPE = self.pendingPPEHearingProtection {
-                    self.pendingPPEHearingProtection = nil
-                    self.setPPEHearingProtection(pendingPPE)
+                if self.settingChange?.stage == .opening {
+                    // Let the initial settings burst finish before deciding whether to write.
+                    self.settingStep = Task { [weak self] in
+                        do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+                        self?.sendPendingSetting()
+                    }
                 }
             } else if !phase.isInFlight {
                 self.pendingConversationalAwareness = nil
-                self.pendingPersonalizedVolume = nil
                 self.pendingOptimizedChargeLimit = nil
                 self.pendingDEOCTempDisableUntil = nil
                 self.pendingCustomEQ = nil
                 self.pendingHeartRateMonitoring = nil
-                self.pendingPPEHearingProtection = nil
+                self.clearSettingChange(confirmed: false)
             }
             if !phase.isActive { self.reportedPPELimit = nil }
             if !phase.isActive && !phase.isInFlight && self.state.heartRateMonitoringEnabled {
@@ -287,7 +335,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
         // 3. Direct fast lookup by cached MAC address once the run loop is active
         DispatchQueue.main.async { [weak self] in
-            self?.connectCachedDeviceDirectly()
+            self?.pollLiveHardwareState()
         }
 
         // 4. Start 1.0s live hardware synchronization timer
@@ -315,45 +363,96 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         }
     }
 
-    public func connectCachedDeviceDirectly() {
-        let iokitConnected = SharedBatteryStore.applyLiveIOKitPowerSources(to: &state)
+    private var audioTarget: String?
+    private var nextAudioRetry: TimeInterval = 0
+    private let hardwareProbe = HardwareProbe("classic")
+    private let playbackProbe = HardwareProbe("playback")
+    private let connectionProbe = HardwareProbe("connection")
+    private var linkRevision = 0
+    private var routeWindow = RouteWindow()
+    private var radioUnavailable = false
+    private func radioChanged(_ radio: CBManagerState) {
+        finishStartupPermissionsIfReady()
+        switch radio {
+        case .poweredOff, .resetting, .unauthorized, .unsupported:
+            radioUnavailable = true
+            linkRevision += 1
+            routeWindow.clear()
+            lastDevice = nil
+            disconnectNotification?.unregister()
+            disconnectNotification = nil
+            disconnectNotifiedAddress = ""
+            if advancedSessionActive { endAdvancedSession(reconnect: false, resetLink: false) }
+            state.isConnected = false
+            persistAndReloadWidgets()
+        case .poweredOn:
+            radioUnavailable = false
+            pollLiveHardwareState()
+        default: break
+        }
+    }
 
-        // Look up ONLY genuine AirPods Pro 3 (`0x2027` / `0x2028` / `0x2029`)
-        if let dev = AirPodsHardwareSwitchController.shared.device(forAddress: state.macAddress),
-           AirPodsHardwareSwitchController.isAirPodsPro3Device(dev) {
-            AirPodsHardwareSwitchController.shared.bindDevice(dev)
-            registerDisconnectNotification(for: dev)
-            if let name = dev.name, !name.isEmpty {
-                state.deviceName = name
-            }
-            if let addr = dev.addressString, !addr.isEmpty {
-                state.macAddress = addr
-            }
-            if dev.isConnected() || iokitConnected {
-                state.isConnected = true
-                _ = AirPodsHardwareSwitchController.setAsDefaultCoreAudioOutputDevice(
-                    macAddress: state.macAddress,
-                    deviceName: state.deviceName
-                )
-                syncFromClassicPeer()
-            } else {
-                state.isConnected = false
-                state.isLeftInEar = false
-                state.isRightInEar = false
-            }
-        } else {
-            state.isConnected = iokitConnected
-            if !iokitConnected {
-                state.isLeftInEar = false
-                state.isRightInEar = false
+    @Published public private(set) var routedElsewhere = false
+    private var needsRoute: Bool {
+        !state.isConnected || routedElsewhere || routeWindow.active(at: ProcessInfo.processInfo.systemUptime)
+    }
+    private var lastDevice: IOBluetoothDevice?
+    private var reconnectGate = PlaybackReconnectGate()
+    private var playbackBeforeDisconnect: Bool {
+        knownPlayerIsPlaying.values.contains(true) || StereoHFPController.shared.headset?.isOutputRunning == true
+    }
+    private var playbackCooldown = CallCooldown()
+    @Published public private(set) var connecting = false
+    @Published public private(set) var connectionFailure = false
+
+    public func connectCachedDeviceDirectly() {
+        connect(automatic: false)
+    }
+
+    private func connect(automatic: Bool) {
+        guard !radioUnavailable, !connecting, !advancedSessionActive, aacpSessionPhase != .restoring, needsRoute else { return }
+        guard let device = lastDevice else {
+            connectionFailure = true
+            pollLiveHardwareState()
+            return
+        }
+        let address = state.macAddress
+        connecting = true
+        connectionFailure = false
+        let routeOnly = state.isConnected
+        connectionProbe.read({ PlaybackRoute.connect(device, address: address, automatic: automatic, routeOnly: routeOnly) }) { [weak self] ok in
+            guard let self else { return }
+            self.connecting = false
+            if ok { self.routeWindow.clear() }
+            self.connectionFailure = !ok && self.needsRoute
+            self.pollLiveHardwareState()
+        }
+    }
+
+    private func checkPlayback() {
+        guard needsRoute, !radioUnavailable, state.automaticConnectionEnabled, lastDevice != nil,
+              !advancedSessionActive, aacpSessionPhase != .restoring else { return }
+        let revision = linkRevision
+        let windowOnly = state.isConnected && !routedElsewhere
+        let output = StereoHFPController.shared.headset?.outputDeviceID
+        playbackProbe.read({
+            if windowOnly, let output, StereoHFPHardware.getUInt32(AudioObjectID(kAudioObjectSystemObject),
+                selector: kAudioHardwarePropertyDefaultOutputDevice) == output { return nil as (Bool, Bool)? }
+            guard PlaybackRoute.builtInPlayback() else { return (false, false) }
+            let mic = StereoHFPHardware.isExternalMicActive(excludingPID: getpid())
+            return (mic, !mic)
+        }) { [weak self] result in
+            guard let self, revision == self.linkRevision else { return }
+            guard let (mic, playing) = result else { self.routeWindow.clear(); return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if mic { self.playbackCooldown.recordActivity(at: now) }
+            guard self.needsRoute else { return }
+            let eligible = self.state.automaticConnectionEnabled && !self.connecting && !self.playbackCooldown.busy(at: now) &&
+                Date().timeIntervalSince(self.lastBLELidClosedTime) > 5
+            if self.reconnectGate.observe(playing: playing, eligible: eligible, now: ProcessInfo.processInfo.systemUptime) {
+                self.connect(automatic: true)
             }
         }
-
-        refreshHardwareMetadataIfNeeded()
-        SpatialAudioController.shared.configure(macAddress: state.macAddress)
-        StereoHFPController.shared.configure(macAddress: state.macAddress)
-        connectionStatusDescription = state.placementSummary
-        persistAndReloadWidgets()
     }
 
     /// Invoked by IOBluetooth on `com.apple.bluetooth.iobluetooth.coordinatorQueue`.
@@ -384,10 +483,13 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             let resolvedAddr = addr.isEmpty ? self.state.macAddress : addr
             SpatialAudioController.shared.configure(macAddress: resolvedAddr)
             StereoHFPController.shared.configure(macAddress: resolvedAddr)
-            _ = AirPodsHardwareSwitchController.setAsDefaultCoreAudioOutputDevice(
-                macAddress: addr.isEmpty ? self.state.macAddress : addr,
-                deviceName: name.isEmpty ? self.state.deviceName : name
-            )
+            self.linkRevision += 1
+            self.lastDevice = device
+            if !self.connecting && !self.advancedSessionActive && self.aacpSessionPhase != .restoring {
+                self.routeWindow.opened(at: ProcessInfo.processInfo.systemUptime)
+                self.reconnectGate = PlaybackReconnectGate()
+            }
+            self.connectionFailure = false
             self.pollLiveHardwareState()
         }
     }
@@ -423,6 +525,9 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             if self.advancedSessionActive {
                 self.endAdvancedSession(reconnect: false, resetLink: false)
             }
+            self.linkRevision += 1
+            self.routeWindow.clear()
+            self.reconnectGate.disconnected(duringPlayback: self.playbackBeforeDisconnect)
             self.hasReceivedLiveL2CAPBattery = false
             self.preDuckVolume = nil
             self.state.isConnected = false
@@ -431,6 +536,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             self.state.isRightInEar = false
             self.state.isConversationDuckingActive = false
             self.state.latestHeartRate = nil
+            self.audioTarget = nil
             SpatialAudioController.shared.refresh()
             self.connectionStatusDescription = self.state.placementSummary
             self.persistAndReloadWidgets()
@@ -504,6 +610,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     private func handleAACPEarDetectionPlayback(nowInEarCount: Int, nowInCaseCount: Int) {
         let prevInEarCount = lastAACPInEarCount ?? nowInEarCount
         lastAACPInEarCount = nowInEarCount
+        guard !temporarySession else { return }
         let action = Self.earRemovalPlaybackAction(
             enabled: autoPauseOnEarRemoval && aacpSessionPhase.isActive,
             prevInEarCount: prevInEarCount,
@@ -518,16 +625,15 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         case .none:
             return
         case .pause:
-            let activeProcs = MediaRemotePlaybackRecovery.activeOutputBundleIDs()
-            guard Self.shouldAutoPause(activeBundleIDs: activeProcs, knownPlayerIsPlaying: knownPlayerIsPlaying) else {
-                NSLog("SequoiaPods EarPause: skipping pause (active=%@ known=%@)",
-                      activeProcs.sorted().joined(separator: ","), String(describing: knownPlayerIsPlaying))
-                return
-            }
-            let ok = MediaRemotePlaybackRecovery.sendPause()
-            NSLog("SequoiaPods EarPause: sendPause=%d active=%@", ok ? 1 : 0, activeProcs.sorted().joined(separator: ","))
-            if ok {
-                didAutoPauseForEarRemoval = true
+            earRevision += 1
+            let revision = earRevision
+            earProbe.read({
+                StereoHFPHardware.isExternalMicActive(excludingPID: getpid()) ? [] : MediaRemotePlaybackRecovery.activeOutputBundleIDs()
+            }) { [weak self] active in
+                guard let self, self.earRevision == revision, self.aacpSessionPhase.isActive,
+                      self.autoPauseOnEarRemoval, self.lastAACPInEarCount == nowInEarCount,
+                      Self.shouldAutoPause(activeBundleIDs: active, knownPlayerIsPlaying: self.knownPlayerIsPlaying) else { return }
+                self.didAutoPauseForEarRemoval = MediaRemotePlaybackRecovery.sendPause()
             }
         case .resume:
             didAutoPauseForEarRemoval = false
@@ -539,33 +645,72 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     // MARK: - Live `CBClassicPeer` & `IOPowerSources` Synchronization
 
     public func pollLiveHardwareState() {
+        guard !radioUnavailable else { return }
         // Avoid flickering to Disconnected during the intentional 1.5s reconnect of an AACP takeover.
         if AirPodsHardwareSwitchController.shared.isExpectingTakeoverDisconnect {
             return
         }
+        let base = state
+        let revision = linkRevision
+        let cached = lastDevice
+        let includeAccessories = !(AirPodsHardwareSwitchController.shared.hasActiveAACPSocket && hasReceivedLiveL2CAPBattery)
+        hardwareProbe.read({
+            var power = base
+            let iokit = SharedBatteryStore.applyLiveIOKitPowerSources(to: &power, includeAccessories: includeAccessories)
+            let address = PlaybackRoute.normalize(power.macAddress)
+            let device: IOBluetoothDevice?
+            if let cached, PlaybackRoute.normalize(cached.addressString ?? "") == address {
+                device = cached
+            } else {
+                let paired = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? [])
+                    .filter(AirPodsHardwareSwitchController.isAirPodsPro3Device)
+                device = paired.first { PlaybackRoute.normalize($0.addressString ?? "") == address }
+                    ?? paired.first { $0.isConnected() } ?? (address.isEmpty ? paired.first : nil)
+            }
+            let connected = device?.isConnected() ?? false
+            if let device, let addr = device.addressString {
+                power.macAddress = addr
+                if let name = device.name { power.deviceName = name }
+            }
+            var fields: [String: Any] = [:]
+            if connected, let device, device.responds(to: NSSelectorFromString("classicPeer")),
+               let peer = device.value(forKey: "classicPeer") as? NSObject {
+                for key in ["name", "productID", "serialNumber", "batteryPercentLeft", "batteryPercentRight",
+                            "batteryPercentCase", "listeningMode", "listeningModeConfigs", "oneBudANCMode",
+                            "inEarDetectionEnabled", "micMode", "smartRoutingEnabled", "primaryInEarStatus",
+                            "secondaryInEarStatus"] where peer.responds(to: NSSelectorFromString(key)) {
+                    fields[key] = peer.value(forKey: key)
+                }
+            }
+            return (power, iokit, device, connected, fields)
+        }) { [weak self] result in
+            guard let self, self.linkRevision == revision, !AirPodsHardwareSwitchController.shared.isExpectingTakeoverDisconnect else { return }
+            let (power, iokit, device, connected, fields) = result
+            self.applyPoll(base: base, power: power, iokitConnected: iokit, boundDevice: device, classicConnected: connected, fields: fields)
+        }
+    }
+
+    private func applyPoll(base: AirPodsPro3State, power: AirPodsPro3State, iokitConnected: Bool,
+                           boundDevice: IOBluetoothDevice?, classicConnected: Bool, fields: [String: Any]) {
         let before = state
         let wasConnected = state.isConnected
         let wasBothInCase = state.areBothBudsInCase
         let hasAACP = AirPodsHardwareSwitchController.shared.hasActiveAACPSocket
-        if !hasAACP {
-            hasReceivedLiveL2CAPBattery = false
+        // Never replace a setting, BLE event or telemetry frame received during a slow probe.
+        if state == base && !(hasAACP && hasReceivedLiveL2CAPBattery) {
+            if power != state { state = power }
+        } else {
+            if state.macBattery != power.macBattery { state.macBattery = power.macBattery }
+            if state.isMacCharging != power.isMacCharging { state.isMacCharging = power.isMacCharging }
+            if state.isMacOnACPower != power.isMacOnACPower { state.isMacOnACPower = power.isMacOnACPower }
+            if state.isMacPausedAt80 != power.isMacPausedAt80 { state.isMacPausedAt80 = power.isMacPausedAt80 }
         }
-        let iokitConnected = SharedBatteryStore.applyLiveIOKitPowerSources(
-            to: &state,
-            includeAccessories: !(hasAACP && hasReceivedLiveL2CAPBattery)
-        )
-        let boundDevice: IOBluetoothDevice? = {
-            guard let dev = AirPodsHardwareSwitchController.shared.device(forAddress: state.macAddress),
-                  AirPodsHardwareSwitchController.isAirPodsPro3Device(dev) else {
-                return nil
-            }
-            return dev
-        }()
-        if let boundDevice {
+        if let boundDevice, boundDevice !== lastDevice {
+            lastDevice = boundDevice
+            AirPodsHardwareSwitchController.shared.bindDevice(boundDevice)
             registerDisconnectNotification(for: boundDevice)
+            refreshHardwareMetadataIfNeeded()
         }
-        let classicConnected = boundDevice?.isConnected() ?? false
-
         if hasAACP {
             state.isConnected = true
         } else if boundDevice != nil {
@@ -593,9 +738,18 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         }
 
         if state.isConnected {
-            syncFromClassicPeer()
-            SpatialAudioController.shared.configure(macAddress: state.macAddress)
-            StereoHFPController.shared.configure(macAddress: state.macAddress)
+            if !routedElsewhere { connectionFailure = false }
+            syncFromClassicPeer(fields)
+            // The battery poll runs every second. CoreAudio has its own listeners.
+            // Retry a missing endpoint slowly in case HAL published it late.
+            let now = ProcessInfo.processInfo.systemUptime
+            if !wasConnected || audioTarget != state.macAddress ||
+                (now >= nextAudioRetry && StereoHFPController.shared.headset == nil) {
+                audioTarget = state.macAddress
+                nextAudioRetry = now + 15
+                SpatialAudioController.shared.configure(macAddress: state.macAddress)
+                StereoHFPController.shared.configure(macAddress: state.macAddress)
+            }
             // If Classic Bluetooth just connected with both buds in case, or both buds were just placed
             // into the case while connected, the lid is open unless BLE just reported LidClosed.
             if Date().timeIntervalSince(lastBLELidClosedTime) > 3.0
@@ -603,10 +757,22 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                 state.isCaseLidOpen = true
             }
         } else {
+            if wasConnected { reconnectGate.disconnected(duringPlayback: playbackBeforeDisconnect) }
             state.isCaseLidOpen = false
-            SpatialAudioController.shared.refresh()
+            if wasConnected || audioTarget != nil {
+                audioTarget = nil
+                SpatialAudioController.shared.refresh()
+            }
             triggerOneShotBLECasePeekIfNeeded()
         }
+        let headset = StereoHFPController.shared.headset
+        let away = state.isConnected && headset?.isRoutedElsewhere == true &&
+            !state.macAddress.isEmpty && PlaybackRoute.normalize(headset?.outputUID ?? "").contains(PlaybackRoute.normalize(state.macAddress))
+        if away != routedElsewhere {
+            routedElsewhere = away
+            if away { reconnectGate.disconnected(duringPlayback: false) }
+        }
+        checkPlayback()
         connectionStatusDescription = state.placementSummary
 
         if state != before {
@@ -614,19 +780,14 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         }
     }
 
-    private func syncFromClassicPeer() {
-        guard let peer = AirPodsHardwareSwitchController.shared.classicPeer(forAddress: state.macAddress),
-              AirPodsHardwareSwitchController.isAirPodsPro3Peer(peer) else {
-            return
-        }
-
-        if let name = peer.value(forKey: "name") as? String, !name.isEmpty {
+    private func syncFromClassicPeer(_ peer: [String: Any]) {
+        if let name = peer["name"] as? String, !name.isEmpty {
             state.deviceName = name
         }
-        if let pid = peer.value(forKey: "productID") as? UInt16, AirPodsPro3Hardware.isAirPodsPro3(productID: pid) {
+        if let pid = peer["productID"] as? UInt16, AirPodsPro3Hardware.isAirPodsPro3(productID: pid) {
             state.productID = pid
         }
-        if let serial = peer.value(forKey: "serialNumber") as? String, !serial.isEmpty {
+        if let serial = peer["serialNumber"] as? String, !serial.isEmpty {
             state.serialNumber = serial
         }
 
@@ -635,13 +796,13 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         // percentages (e.g. 79/78) for hours when AACP disconnects; never overwrite live BLE
         // or persisted readings with it.
         if !hasReceivedLiveL2CAPBattery && !AirPodsHardwareSwitchController.shared.hasActiveAACPSocket {
-            if state.leftBattery < 0, let left = peer.value(forKey: "batteryPercentLeft") as? Int, (1...100).contains(left) {
+            if state.leftBattery < 0, let left = peer["batteryPercentLeft"] as? Int, (1...100).contains(left) {
                 state.leftBattery = left
             }
-            if state.rightBattery < 0, let right = peer.value(forKey: "batteryPercentRight") as? Int, (1...100).contains(right) {
+            if state.rightBattery < 0, let right = peer["batteryPercentRight"] as? Int, (1...100).contains(right) {
                 state.rightBattery = right
             }
-            if let caseBatt = peer.value(forKey: "batteryPercentCase") as? Int, (1...100).contains(caseBatt) {
+            if let caseBatt = peer["batteryPercentCase"] as? Int, (1...100).contains(caseBatt) {
                 state.caseBattery = caseBatt
                 state.isCaseBeaconActive = true
                 SharedBatteryStore.shared.saveLastCaseBattery(caseBatt)
@@ -650,7 +811,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         triggerOneShotBLECasePeekIfNeeded()
 
         if !AirPodsHardwareSwitchController.shared.hasActiveAACPSocket && Date().timeIntervalSince(lastUserModeChangeTime) >= 1.5 {
-            if let rawMode = peer.value(forKey: "listeningMode") as? UInt8,
+            if let rawMode = peer["listeningMode"] as? UInt8,
                let mode = ListeningMode(rawValue: rawMode) {
                 state.listeningMode = mode
             }
@@ -658,37 +819,38 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
         // Listening Mode Configs Mask (stem Press-and-Hold cycle)
         if Date().timeIntervalSince(lastUserCycleMaskChangeTime) >= 1.5,
-           let mask = peer.value(forKey: "listeningModeConfigs") as? UInt32, mask > 0 {
+           let mask = peer["listeningModeConfigs"] as? UInt32, mask > 0 {
             state.listeningModeConfigsMask = mask & 0x0F
         }
 
         // One-Bud ANC Mode (1 = Enabled, 2 = Disabled)
-        if let oneBud = peer.value(forKey: "oneBudANCMode") as? UInt8, oneBud > 0 {
+        if let oneBud = peer["oneBudANCMode"] as? UInt8, oneBud > 0 {
             state.oneBudANCEnabled = (oneBud == 1)
         }
 
         // Automatic Ear Detection
-        if let inEarDet = peer.value(forKey: "inEarDetectionEnabled") as? Bool {
+        if let inEarDet = peer["inEarDetectionEnabled"] as? Bool {
             state.inEarDetectionEnabled = inEarDet
-        } else if let inEarDetInt = peer.value(forKey: "inEarDetectionEnabled") as? Int {
+        } else if let inEarDetInt = peer["inEarDetectionEnabled"] as? Int {
             state.inEarDetectionEnabled = (inEarDetInt != 0)
         }
 
         // Microphone Mode (0 = Automatic, 1 = Always Left, 2 = Always Right)
-        if let rawMic = peer.value(forKey: "micMode") as? UInt8,
+        if let rawMic = peer["micMode"] as? UInt8,
            let mic = MicrophoneMode(rawValue: rawMic) {
             state.microphoneMode = mic
         }
 
         // Smart Routing / Automatic Connection
-        if let smartRouting = peer.value(forKey: "smartRoutingEnabled") as? UInt8, smartRouting > 0 {
+        if UserDefaults.standard.object(forKey: "SequoiaPods.automaticConnection") == nil,
+           let smartRouting = peer["smartRoutingEnabled"] as? UInt8, smartRouting > 0 {
             state.automaticConnectionEnabled = (smartRouting == 1)
         }
 
         // In-Ear / In-Case Placement from primaryInEarStatus & secondaryInEarStatus
         // 0 = inEar, 1 = outOfEar, 2 = inCase, 3 = notDetected / unknown
-        if let pStatus = peer.value(forKey: "primaryInEarStatus") as? UInt8,
-           let sStatus = peer.value(forKey: "secondaryInEarStatus") as? UInt8,
+        if let pStatus = peer["primaryInEarStatus"] as? UInt8,
+           let sStatus = peer["secondaryInEarStatus"] as? UInt8,
            (pStatus <= 2 || sStatus <= 2) {
             if pStatus == 0 && sStatus == 0 {
                 // Both buds in ears
@@ -892,6 +1054,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     public func setAutomaticConnection(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "SequoiaPods.automaticConnection")
         state.automaticConnectionEnabled = enabled
         AirPodsHardwareSwitchController.shared.invokeUInt8Setter(
             "setSmartRoutingEnabled:",
@@ -997,20 +1160,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     public func setPersonalizedVolume(_ enabled: Bool) {
-        lastUserPersonalizedVolumeChangeTime = Date()
-        state.personalizedVolumeEnabled = enabled
-        if aacpSessionPhase.isActive {
-            sendAACPFrame(
-                AACPPacketBuilder.setPersonalizedVolume(enabled: enabled),
-                summary: "Adaptive Volume → \(enabled ? "ON" : "OFF")"
-            )
-        } else if state.isConnected {
-            pendingPersonalizedVolume = enabled
-            if !aacpSessionPhase.isInFlight {
-                startAdvancedSession()
-            }
-        }
-        persistAndReloadWidgets()
+        changeSetting(.adaptiveVolumeConfig, enabled: enabled)
     }
 
     public func setOptimizedChargeLimit(_ enabled: Bool) {
@@ -1101,12 +1251,11 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         pendingCaseToneVolumeSendWorkItem = nil
         reportedPPELimit = nil
         pendingConversationalAwareness = nil
-        pendingPersonalizedVolume = nil
         pendingOptimizedChargeLimit = nil
         pendingDEOCTempDisableUntil = nil
         pendingCustomEQ = nil
         pendingHeartRateMonitoring = nil
-        pendingPPEHearingProtection = nil
+        clearSettingChange(confirmed: false)
         if state.isConversationDuckingActive || preDuckVolume != nil {
             state.isConversationDuckingActive = false
             if let restore = preDuckVolume {
@@ -1124,6 +1273,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
         state.latestHeartRate = nil
         advancedSessionActive = false
         didAutoPauseForEarRemoval = false
+        earRevision += 1
         lastAACPInEarCount = nil
         hasReceivedLiveL2CAPBattery = false
         if !reconnect || !resetLink {
@@ -1222,25 +1372,49 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     }
 
     public func setPPEHearingProtection(_ enabled: Bool) {
-        state.hearingHealth.ppeHearingProtectionEnabled = enabled
-        if !aacpSessionPhase.isActive {
-            guard state.isConnected else {
-                persistAndReloadWidgets()
-                return
-            }
-            pendingPPEHearingProtection = enabled
-            if !aacpSessionPhase.isInFlight {
-                startAdvancedSession()
-            }
-            persistAndReloadWidgets()
-            return
+        changeSetting(.ppeToggleConfig, enabled: enabled)
+    }
+
+    private func changeSetting(_ id: AACPControlCommandID, enabled: Bool) {
+        guard state.isConnected, aacpSessionPhase != .restoring, settingChange == nil else { return }
+        let change = DeviceSettingChange(id: id, enabled: enabled,
+            temporary: !aacpSessionPhase.isActive && !aacpSessionPhase.isInFlight)
+        unconfirmedSetting = nil
+        unchangedSetting = nil
+        settingChange = change
+        settingTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            self?.finishSettingChange(confirmed: false)
         }
-        pendingPPEHearingProtection = nil
-        sendAACPFrame(
-            AACPPacketBuilder.setPPEHearingProtection(enabled: enabled),
-            summary: "Hearing Protection → \(enabled ? "ON" : "OFF")"
-        )
-        persistAndReloadWidgets()
+        if aacpSessionPhase.isActive {
+            sendPendingSetting()
+        } else if change.temporary {
+            startAdvancedSession()
+        }
+    }
+
+    private func sendPendingSetting() {
+        guard aacpSessionPhase.isActive, let packet = settingChange?.enqueue() else { return }
+        sendAACPFrame(packet, summary: "Change AirPods setting")
+    }
+
+    private func clearSettingChange(confirmed: Bool) {
+        guard let change = settingChange else { return }
+        settingStep?.cancel()
+        settingStep = nil
+        settingTimeout?.cancel()
+        settingTimeout = nil
+        unconfirmedSetting = confirmed ? nil : change.id
+        settingChange = nil
+    }
+
+    private func finishSettingChange(confirmed: Bool) {
+        let release = temporarySession
+        clearSettingChange(confirmed: confirmed)
+        if release {
+            // Release only the control channel. Never cycle the audio link for a setting.
+            endAdvancedSession(reconnect: false, resetLink: false)
+        }
     }
 
     public func applyHearingHealthConfiguration(_ config: HearingHealthConfiguration) {
@@ -1430,8 +1604,12 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
     // MARK: - L2CAP Transmit & Receive
 
     public func sendAACPFrame(_ data: Data, summary: String) {
-        recordPacket(.tx, summary: summary, data: data)
-        _ = AirPodsHardwareSwitchController.shared.writeRawAACP(data, macAddress: state.macAddress)
+        if temporarySession && data != settingChange?.packet {
+            settingChange?.temporary = false
+        }
+        if AirPodsHardwareSwitchController.shared.writeRawAACP(data, macAddress: state.macAddress) {
+            recordPacket(.tx, summary: summary, data: data)
+        }
     }
 
     public func handleIncomingL2CAPData(_ data: Data) {
@@ -1537,7 +1715,7 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
             let nowInEarCount = (state.isLeftInEar ? 1 : 0) + (state.isRightInEar ? 1 : 0)
             let nowInCaseCount = (state.isLeftInCase ? 1 : 0) + (state.isRightInCase ? 1 : 0)
             let onlyOneBudInEar = (nowInEarCount == 1)
-            if onlyOneBudInEar && state.oneBudANCEnabled && aacpSessionPhase.isActive {
+            if onlyOneBudInEar && state.oneBudANCEnabled && aacpSessionPhase.isActive && !temporarySession {
                 sendAACPFrame(AACPPacketBuilder.setOneBudANC(enabled: true), summary: "Keep One-Bud ANC (0x1B = 1)")
             }
             handleAACPEarDetectionPlayback(nowInEarCount: nowInEarCount, nowInCaseCount: nowInCaseCount)
@@ -1560,9 +1738,23 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                 if Date().timeIntervalSince(lastUserConversationalChangeTime) >= 1.5 {
                     state.conversationalAwarenessEnabled = (first == 0x01)
                 }
-            case .adaptiveVolumeConfig:
-                if Date().timeIntervalSince(lastUserPersonalizedVolumeChangeTime) >= 1.5 {
-                    state.personalizedVolumeEnabled = (first == 0x01)
+            case .adaptiveVolumeConfig, .ppeToggleConfig:
+                guard first == 1 || first == 2 else { break }
+                if cmdID == .adaptiveVolumeConfig {
+                    state.personalizedVolumeEnabled = first == 1
+                } else {
+                    state.hearingHealth.ppeHearingProtectionEnabled = first == 1
+                }
+                if let change = settingChange {
+                    let result = change.report(cmdID, value: first)
+                    NSLog("SequoiaPods AACP: setting %02x report %@", cmdID.rawValue, String(describing: result))
+                    switch result {
+                    case .pending: break
+                    case .confirmed, .alreadySet: finishSettingChange(confirmed: true)
+                    case .unchanged:
+                        unchangedSetting = cmdID
+                        finishSettingChange(confirmed: false)
+                    }
                 }
             case .listeningModeCycleMask:
                 if Date().timeIntervalSince(lastUserCycleMaskChangeTime) >= 1.5, first > 0 {
@@ -1572,8 +1764,6 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
                 state.allowOffListeningMode = (first == 0x01)
             case .sleepDetectionConfig:
                 state.sleepDetectionEnabled = (first == 0x01)
-            case .ppeToggleConfig:
-                state.hearingHealth.ppeHearingProtectionEnabled = (first == 0x01)
             case .ppeCapLevelConfig:
                 if (75...100).contains(Int(first)) {
                     reportedPPELimit = Int(first)
@@ -2211,6 +2401,8 @@ public final class AirPodsPro3BluetoothManager: NSObject, ObservableObject {
 
 extension AirPodsPro3BluetoothManager: CBCentralManagerDelegate {
     nonisolated public func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        let radio = central.state
+        Task { @MainActor [weak self] in self?.radioChanged(radio) }
         guard central.state == .poweredOn else { return }
         central.scanForPeripherals(
             withServices: nil,

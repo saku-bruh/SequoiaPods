@@ -44,6 +44,10 @@ let package = Package(
                 .swiftLanguageMode(.v5)
             ]
         ),
+        .testTarget(
+            name: "HardwareTests",
+            dependencies: ["AirPodsPro3Core"]
+        ),
         .executableTarget(
             name: "AirPodsPro3Tests",
             dependencies: ["AirPodsPro3Core"],

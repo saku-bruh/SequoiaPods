@@ -33,7 +33,7 @@ macOS Sequoia shipped before AirPods Pro 3 existed, so it lacks Pro 3 glyphs (`a
 
 - macOS 15.0 (Sequoia) or later, Apple silicon
 - AirPods Pro 3 (`A3063` / `A3064`, case `A3122`) paired with the Mac
-- Bluetooth permission (microphone permission is optional, only for Instant AirPods Mic)
+- Bluetooth permission. On first launch, SequoiaPods waits for the Bluetooth decision before requesting optional microphone access for Instant AirPods Mic. Granting access leaves your Instant Mic setting unchanged.
 
 ## Build & Install
 
@@ -50,9 +50,19 @@ If macOS blocks the ad-hoc signed build on first launch:
 xattr -cr /Applications/SequoiaPods.app
 ```
 
+## Reconnecting after another device
+
+With **Connect to This Mac Automatically** enabled, sustained playback on the built-in speakers triggers a connection attempt to the paired AirPods Pro 3. SequoiaPods retries once if the other device is slow to release them. It leaves external outputs alone and waits during microphone activity. **Connect AirPods** in the menu starts a manual attempt.
+
 ## Notes on AACP
 
-In default mode, `bluetoothd` owns the AirPods' AACP channel (L2CAP PSM `0x1001`), keeping handoff, Head Tracking, and Control Center working. When you toggle an AACP-only feature on, SequoiaPods briefly takes over that channel; toggling **Adaptive Audio (AACP)** off hands control back to macOS.
+macOS normally manages the AirPods control channel. **Hearing Protection** and **Adaptive Volume** can be changed directly. SequoiaPods opens a temporary AACP session if necessary, waits for a matching device report, then closes the channel without cycling Bluetooth. An existing session stays open. If the AirPods do not echo a write, SequoiaPods requests one fresh settings snapshot. The menu distinguishes an unchanged value from a missing response.
+
+Features that consume live events, including heart rate and sleep detection, still use the persistent session. While SequoiaPods owns the channel, native Handoff and Control Center controls can be unavailable. Turning off a persistent session resets the Bluetooth link to restore native control.
+
+## Verification
+
+Run `swift test` for the hardware scheduling and call tests and `swift run AirPodsPro3Tests` for the protocol and playback checks.
 
 ## Credits
 

@@ -83,10 +83,8 @@ public final class SpatialAudioController: ObservableObject {
             refresh()
             return
         }
-        guard let id = resolveAirPodsOutputDeviceID(),
-              getUInt32Property(AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDefaultOutputDevice) == id,
-              let client = getUInt32Property(id, selector: FourCC.acsc), client > 0,
-              getUInt32Property(id, selector: FourCC.htst) == 1 else { return }
+        guard let client = trackingClient else { refresh(); return }
+        let id = observedDeviceID
         stallCheck?.cancel()
         if event == .stalled {
             // relatived routinely emits "Tracking stalled" ~0.3s after Starting source DM
@@ -96,8 +94,7 @@ public final class SpatialAudioController: ObservableObject {
                 do { try await Task.sleep(for: .seconds(6.5)) } catch { return }
                 guard let self,
                       self.observedDeviceID == id,
-                      self.getUInt32Property(id, selector: FourCC.acsc) == client,
-                      self.getUInt32Property(id, selector: FourCC.htst) == 1 else { return }
+                      self.trackingClient == client else { return }
                 self.motionClient = client
                 self.motionIssue = .stalled
                 self.refresh()
@@ -138,7 +135,7 @@ public final class SpatialAudioController: ObservableObject {
         static let apac: UInt32 = 0x61706163 // 'apac' Apple Positional Audio Codec
     }
 
-    private static let observedDeviceSelectors: [AudioObjectPropertySelector] = [
+    private nonisolated static let observedDeviceSelectors: [AudioObjectPropertySelector] = [
         FourCC.spav, FourCC.spcs, FourCC.spsv, FourCC.spss,
         FourCC.htav, FourCC.htac, FourCC.htst, FourCC.acsc, FourCC.spnc, FourCC.spfi
     ]
@@ -413,16 +410,51 @@ public final class SpatialAudioController: ObservableObject {
 
     public func configure(macAddress: String) {
         let normalized = macAddress.replacingOccurrences(of: "-", with: ":").lowercased()
-        let changed = (normalized != targetMacAddress)
         targetMacAddress = normalized
-        if changed || observedDeviceID == kAudioObjectUnknown {
-            rebindDeviceListeners()
-        }
         refresh()
     }
 
+    private let probe = HardwareProbe("spatial")
+    private var trackingClient: UInt32?
+
+    private struct Reading {
+        let id: AudioDeviceID
+        let values: [UInt32: UInt32]
+        let format: String?
+        let isDefault: Bool
+        let liveClient: Bool
+        let disabled: Bool
+        let blocker: String?
+    }
+
+    private nonisolated func readSpatial(_ target: String) -> Reading? {
+        guard let id = resolveAirPodsOutputDeviceID(target) else { return nil }
+        var values = [UInt32: UInt32]()
+        for key in Self.observedDeviceSelectors + [FourCC.spap] {
+            values[key] = getUInt32Property(id, selector: key)
+        }
+        let uid = getCFStringProperty(id, selector: kAudioDevicePropertyDeviceUID) ?? ""
+        let isDefault = getUInt32Property(AudioObjectID(kAudioObjectSystemObject),
+            selector: kAudioHardwarePropertyDefaultOutputDevice) == id
+        let disabled = Self.isAccessibilityHeadTrackingDisabled()
+        let client = values[FourCC.acsc] ?? 0
+        return Reading(id: id, values: values, format: getCFStringProperty(id, selector: FourCC.spfo),
+                       isDefault: isDefault, liveClient: client > 0 && Self.isValidSpatialClientPID(client),
+                       disabled: disabled, blocker: disabled ? Self.detectARKHeadTrackingOverrideAppName(
+                        airPodsOutputUID: uid, isAirPodsDefaultOutput: isDefault) : nil)
+    }
+
     public func refresh() {
-        guard let devID = resolveAirPodsOutputDeviceID() else {
+        let target = targetMacAddress
+        probe.read({ self.readSpatial(target) }) { [weak self] reading in
+            guard let self, self.targetMacAddress == target else { return }
+            self.applySpatial(reading)
+        }
+    }
+
+    private func applySpatial(_ reading: Reading?) {
+        guard let reading else {
+            trackingClient = nil
             clearMotionIssue()
             if observedDeviceID != kAudioObjectUnknown {
                 removeDeviceListeners()
@@ -433,36 +465,32 @@ public final class SpatialAudioController: ObservableObject {
             return
         }
 
+        let devID = reading.id
         if devID != observedDeviceID {
             clearMotionIssue()
             rebindDeviceListeners(deviceID: devID)
         }
 
-        let spap = getUInt32Property(devID, selector: FourCC.spap) ?? 0
-        let spav = getUInt32Property(devID, selector: FourCC.spav) ?? 0
-        let spsv = getUInt32Property(devID, selector: FourCC.spsv) ?? 0
-        let spcs = getUInt32Property(devID, selector: FourCC.spcs) ?? 0
-        let spss = getUInt32Property(devID, selector: FourCC.spss) ?? 0
-        let htav = getUInt32Property(devID, selector: FourCC.htav) ?? 0
-        let htac = getUInt32Property(devID, selector: FourCC.htac) ?? 1
-        let htst = getUInt32Property(devID, selector: FourCC.htst) ?? 0
-        let spnc = Int(getUInt32Property(devID, selector: FourCC.spnc) ?? 0)
-        let spfi = getUInt32Property(devID, selector: FourCC.spfi) ?? 0
-        let acsc = getUInt32Property(devID, selector: FourCC.acsc) ?? 0
+        let spap = reading.values[FourCC.spap] ?? 0
+        let spav = reading.values[FourCC.spav] ?? 0
+        let spsv = reading.values[FourCC.spsv] ?? 0
+        let spcs = reading.values[FourCC.spcs] ?? 0
+        let spss = reading.values[FourCC.spss] ?? 0
+        let htav = reading.values[FourCC.htav] ?? 0
+        let htac = reading.values[FourCC.htac] ?? 1
+        let htst = reading.values[FourCC.htst] ?? 0
+        let spnc = Int(reading.values[FourCC.spnc] ?? 0)
+        let spfi = reading.values[FourCC.spfi] ?? 0
+        let acsc = reading.values[FourCC.acsc] ?? 0
 
-        let airPodsOutputUID = getCFStringProperty(devID, selector: kAudioDevicePropertyDeviceUID) ?? ""
-        let defaultOutputID = getUInt32Property(AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDefaultOutputDevice)
-        let isAirPodsDefaultOutput = (defaultOutputID == devID)
-
-        let hasLiveClient = acsc > 0 && Self.isValidSpatialClientPID(acsc)
+        let isAirPodsDefaultOutput = reading.isDefault
+        trackingClient = isAirPodsDefaultOutput && htst == 1 && acsc > 0 ? acsc : nil
+        let hasLiveClient = reading.liveClient
         let isAvailable = (spap != 0) && (spav != 0 || spsv != 0) && hasLiveClient
         // The available HAL control can differ from the source channel count.
         let useMultichannelSelector = (spav != 0) && (spsv == 0 || spnc > 2 || spfi == FourCC.qc3 || spfi == FourCC.ec3 || spfi == FourCC.ac3 || spfi == FourCC.apac)
-        let axDisabled = Self.isAccessibilityHeadTrackingDisabled()
-        let arkBlockerName = axDisabled ? Self.detectARKHeadTrackingOverrideAppName(
-            airPodsOutputUID: airPodsOutputUID, isAirPodsDefaultOutput: isAirPodsDefaultOutput
-        ) : nil
-
+        let axDisabled = reading.disabled
+        let arkBlockerName = reading.blocker
         let tracking = Self.trackingState(accessibilityOff: axDisabled, blockedByApp: arkBlockerName != nil,
                                           available: htav != 0, driverAllowed: htac != 0)
         let headTrackingEnabled = tracking.available
@@ -510,7 +538,7 @@ public final class SpatialAudioController: ObservableObject {
             if spfi == FourCC.ac3 {
                 return "Dolby Audio"
             }
-            if let overrideStr = getCFStringProperty(devID, selector: FourCC.spfo), !overrideStr.isEmpty {
+            if let overrideStr = reading.format, !overrideStr.isEmpty {
                 return overrideStr
             }
             return nil
@@ -650,7 +678,6 @@ public final class SpatialAudioController: ObservableObject {
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.rebindDeviceListeners()
                 self.refresh()
             }
         }
@@ -681,14 +708,16 @@ public final class SpatialAudioController: ObservableObject {
         deviceListenerBlock = block
         observedDeviceID = devID
 
-        for sel in Self.observedDeviceSelectors {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: sel,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectHasProperty(devID, &addr) {
-                AudioObjectAddPropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+        probe.queue.async {
+            for sel in Self.observedDeviceSelectors {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: sel,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                if AudioObjectHasProperty(devID, &addr) {
+                    AudioObjectAddPropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+                }
             }
         }
     }
@@ -699,14 +728,16 @@ public final class SpatialAudioController: ObservableObject {
             return
         }
         let devID = observedDeviceID
-        for sel in Self.observedDeviceSelectors {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: sel,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectHasProperty(devID, &addr) {
-                AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+        probe.queue.async {
+            for sel in Self.observedDeviceSelectors {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: sel,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                if AudioObjectHasProperty(devID, &addr) {
+                    AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+                }
             }
         }
         observedDeviceID = kAudioObjectUnknown
@@ -716,6 +747,10 @@ public final class SpatialAudioController: ObservableObject {
     // MARK: - Device & Client Validation Helpers
 
     private func resolveAirPodsOutputDeviceID() -> AudioDeviceID? {
+        resolveAirPodsOutputDeviceID(targetMacAddress)
+    }
+
+    private nonisolated func resolveAirPodsOutputDeviceID(_ targetMacAddress: String) -> AudioDeviceID? {
         guard !targetMacAddress.isEmpty else { return nil }
 
         var addr = AudioObjectPropertyAddress(
@@ -836,7 +871,7 @@ public final class SpatialAudioController: ObservableObject {
         return String(cString: buf)
     }
 
-    private func getUInt32Property(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> UInt32? {
+    private nonisolated func getUInt32Property(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> UInt32? {
         var addr = AudioObjectPropertyAddress(
             mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -849,7 +884,7 @@ public final class SpatialAudioController: ObservableObject {
         return value
     }
 
-    private func getCFStringProperty(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> String? {
+    private nonisolated func getCFStringProperty(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> String? {
         var addr = AudioObjectPropertyAddress(
             mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -866,7 +901,29 @@ public final class SpatialAudioController: ObservableObject {
     }
 }
 
-// MARK: - Real-Time Hardware System Volume Observer (0ms Latency for Smooth HW Volume Key Animation)
+// MARK: - System volume
+
+/// Keep only the newest drag position while the driver finishes a write.
+/// A device change must never redirect a queued write to a different output.
+struct VolumeWriteBuffer {
+    struct Request: Equatable, Sendable {
+        let device: AudioDeviceID
+        let level: Float
+    }
+    private var pending: Request?
+    private var last: Request?
+
+    mutating func submit(device: AudioDeviceID, level: Float) {
+        let request = Request(device: device, level: level)
+        pending = request == last ? nil : request
+    }
+
+    mutating func take() -> Request? {
+        last = pending
+        pending = nil
+        return last
+    }
+}
 
 @MainActor
 public final class SystemVolumeObserver: ObservableObject {
@@ -885,36 +942,71 @@ public final class SystemVolumeObserver: ObservableObject {
 
     private init() {
         installDefaultOutputListener()
-        rebindVolumeListeners()
         refresh()
     }
 
+    private let probe = HardwareProbe("volume")
+    private var writes = VolumeWriteBuffer()
+    private var writing = false
+
     public func refresh() {
-        guard let devID = currentDefaultOutputDeviceID() else { return }
-        if devID != observedDeviceID {
-            rebindVolumeListeners(deviceID: devID)
+        // The last write always requests a fresh reading, including route changes.
+        guard !writing else { return }
+        probe.read({ () -> (AudioDeviceID, Float32?, Bool)? in
+            guard let id = self.currentDefaultOutputDeviceID() else { return nil }
+            return (id, self.readVolume(deviceID: id), self.readMute(deviceID: id))
+        }) { [weak self] result in
+            guard let self, !self.writing, let (id, volume, muted) = result else { return }
+            self.rebindVolumeListeners(deviceID: id)
+            self.applyVolume(volume, muted: muted)
         }
-        if let v = readVolume(deviceID: devID) {
+    }
+
+    private func applyVolume(_ value: Float32?, muted: Bool) {
+        if let v = value {
             let clamped = max(0.0, min(1.0, Double(v)))
             if abs(clamped - volume) > 0.0005 {
                 volume = clamped
             }
         }
-        let muted = readMute(deviceID: devID)
         if muted != isMuted {
             isMuted = muted
         }
     }
 
     public func setVolume(_ newVolume: Double) {
+        guard observedDeviceID != kAudioObjectUnknown else { refresh(); return }
         let clamped = max(0.0, min(1.0, newVolume))
         volume = clamped
-        if clamped > 0.001 && isMuted {
-            isMuted = false
-            setMute(false)
+        writes.submit(device: observedDeviceID, level: Float(clamped))
+        guard !writing else { return }
+        writing = true
+        Task {
+            while let request = writes.take() {
+                let unmute = request.level > 0.001 && isMuted
+                let didUnmute = await withCheckedContinuation { continuation in
+                    probe.queue.async {
+                        guard self.currentDefaultOutputDeviceID() == request.device else {
+                            continuation.resume(returning: false)
+                            return
+                        }
+                        let written = self.writeVolume(request.level, device: request.device)
+                        let changed = written && unmute && self.unmute(device: request.device)
+                        continuation.resume(returning: changed)
+                    }
+                }
+                if didUnmute { isMuted = false }
+                // The slider animates locally. Do not feed every pointer event
+                // through the Bluetooth driver's separate left/right controls.
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            writing = false
+            refresh()
         }
-        guard let devID = currentDefaultOutputDeviceID() else { return }
-        var vol = Float32(clamped)
+    }
+
+    private nonisolated func writeVolume(_ level: Float32, device devID: AudioDeviceID) -> Bool {
+        var vol = level
         let size = UInt32(MemoryLayout<Float32>.size)
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
@@ -922,35 +1014,32 @@ public final class SystemVolumeObserver: ObservableObject {
             mElement: kAudioObjectPropertyElementMain
         )
         if AudioObjectHasProperty(devID, &addr) {
-            _ = AudioObjectSetPropertyData(devID, &addr, 0, nil, size, &vol)
+            return AudioObjectSetPropertyData(devID, &addr, 0, nil, size, &vol) == noErr
         } else {
             var scalarAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyVolumeScalar,
                 mScope: kAudioDevicePropertyScopeOutput,
                 mElement: kAudioObjectPropertyElementMain
             )
-            _ = AudioObjectSetPropertyData(devID, &scalarAddr, 0, nil, size, &vol)
+            return AudioObjectSetPropertyData(devID, &scalarAddr, 0, nil, size, &vol) == noErr
         }
     }
 
-    private func setMute(_ muted: Bool) {
-        guard let devID = currentDefaultOutputDeviceID() else { return }
-        var val: UInt32 = muted ? 1 : 0
+    private nonisolated func unmute(device devID: AudioDeviceID) -> Bool {
+        var val: UInt32 = 0
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
             mScope: kAudioDevicePropertyScopeOutput,
             mElement: kAudioObjectPropertyElementMain
         )
-        if AudioObjectHasProperty(devID, &addr) {
-            _ = AudioObjectSetPropertyData(devID, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &val)
-        }
+        guard AudioObjectHasProperty(devID, &addr) else { return false }
+        return AudioObjectSetPropertyData(devID, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &val) == noErr
     }
 
     private func installDefaultOutputListener() {
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.rebindVolumeListeners()
                 self.refresh()
             }
         }
@@ -982,14 +1071,16 @@ public final class SystemVolumeObserver: ObservableObject {
             kAudioDevicePropertyVolumeScalar,
             kAudioDevicePropertyMute
         ]
-        for sel in selectors {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: sel,
-                mScope: kAudioDevicePropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectHasProperty(devID, &addr) {
-                AudioObjectAddPropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+        probe.queue.async {
+            for sel in selectors {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: sel,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                if AudioObjectHasProperty(devID, &addr) {
+                    AudioObjectAddPropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+                }
             }
         }
     }
@@ -1005,21 +1096,23 @@ public final class SystemVolumeObserver: ObservableObject {
             kAudioDevicePropertyVolumeScalar,
             kAudioDevicePropertyMute
         ]
-        for sel in selectors {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: sel,
-                mScope: kAudioDevicePropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectHasProperty(devID, &addr) {
-                AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+        probe.queue.async {
+            for sel in selectors {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: sel,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                if AudioObjectHasProperty(devID, &addr) {
+                    AudioObjectRemovePropertyListenerBlock(devID, &addr, DispatchQueue.main, block)
+                }
             }
         }
         observedDeviceID = kAudioObjectUnknown
         volumeListenerBlock = nil
     }
 
-    private func currentDefaultOutputDeviceID() -> AudioDeviceID? {
+    private nonisolated func currentDefaultOutputDeviceID() -> AudioDeviceID? {
         var devID = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var addr = AudioObjectPropertyAddress(
@@ -1034,7 +1127,7 @@ public final class SystemVolumeObserver: ObservableObject {
         return devID
     }
 
-    private func readVolume(deviceID: AudioDeviceID) -> Float32? {
+    private nonisolated func readVolume(deviceID: AudioDeviceID) -> Float32? {
         var vol = Float32(0)
         var size = UInt32(MemoryLayout<Float32>.size)
         var addr = AudioObjectPropertyAddress(
@@ -1060,7 +1153,7 @@ public final class SystemVolumeObserver: ObservableObject {
         return nil
     }
 
-    private func readMute(deviceID: AudioDeviceID) -> Bool {
+    private nonisolated func readMute(deviceID: AudioDeviceID) -> Bool {
         var muted: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
         var addr = AudioObjectPropertyAddress(

@@ -4,6 +4,10 @@ import SwiftUI
 
 @MainActor
 private final class SessionDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        AirPodsPro3BluetoothManager.shared.requestStartupPermissions()
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let manager = AirPodsPro3BluetoothManager.shared
         guard manager.advancedSessionActive || manager.aacpSessionPhase == .restoring else { return .terminateNow }
